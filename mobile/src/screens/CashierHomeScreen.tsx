@@ -5,7 +5,7 @@ import * as ImagePicker from 'expo-image-picker';
 import { apiRequest, apiUpload } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
 import { SlideToComplete } from '../components/SlideToComplete';
-import { OrderTakingInterface } from '../components/OrderTakingInterface';
+import { CustomerVisitsPanel } from '../components/CustomerVisitsPanel';
 import { colors, radius, spacing } from '../theme/theme';
 
 type Tender = 'CASH' | 'UPI' | 'CARD';
@@ -15,6 +15,7 @@ const statusLabel = (value: string) => value.replaceAll('_', ' ').toLowerCase().
 export function CashierHomeScreen() {
   const { user, selectedShopId, logout } = useAuthStore();
   const [orders, setOrders] = useState<any[]>([]);
+  const [visitRefreshVersion, setVisitRefreshVersion] = useState(0);
   const [tasks, setTasks] = useState<any[]>([]);
   const [shopSettings, setShopSettings] = useState<any>(null);
   const [selectedOrder, setSelectedOrder] = useState<any | null>(null);
@@ -42,6 +43,7 @@ export function CashierHomeScreen() {
         apiRequest<any>('/api/shops'),
       ]);
       setOrders(orderData?.items ?? (Array.isArray(orderData) ? orderData : []));
+      setVisitRefreshVersion((version) => version + 1);
       setTasks(Array.isArray(taskData) ? taskData : taskData?.tasks ?? []);
       const shopList = Array.isArray(shops) ? shops : shops?.items ?? [];
       setShopSettings(shopList.find((shop: any) => shop.id === selectedShopId)?.settings ?? null);
@@ -57,13 +59,16 @@ export function CashierHomeScreen() {
   const now = clockNow;
   const timeZone = shopSettings?.timezone ?? 'Asia/Kolkata';
   const time = (value: string) => new Intl.DateTimeFormat('en-IN', { timeZone, hour: '2-digit', minute: '2-digit' }).format(new Date(value));
-  const orderWindowActive = (() => {
-    const { orderStartTime: start, orderEndTime: end } = shopSettings ?? {};
-    if (!start || !end) return false;
-    const current = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
-    return start === end || (start < end ? current >= start && current < end : current >= start || current < end);
-  })();
-  const activeOrders = orders.filter((order) => !['COMPLETED', 'CANCELLED'].includes(order.status));
+  const orderWindowActive = tasks.some((task) => {
+    const member = task.members?.find((row: any) => row.userId === user?.id);
+    const activeStatuses = ['SCHEDULED', 'AVAILABLE', 'IN_PROGRESS'];
+    return task.operationalType === 'ORDER_TAKING'
+      && activeStatuses.includes(task.status)
+      && activeStatuses.includes(member?.status)
+      && new Date(task.scheduledStart).getTime() <= now.getTime()
+      && now.getTime() < new Date(task.scheduledEnd).getTime();
+  });
+  const legacyOrders = orders.filter((order) => !order.visitId);
   const currentTask = sortedTasks.find((task) => !['COMPLETED', 'CANCELLED'].includes(task.status) && new Date(task.scheduledStart).getTime() <= now.getTime() && new Date(task.scheduledEnd).getTime() >= now.getTime()) ?? null;
   const taskTooEarly = currentTask ? now.getTime() < Math.max(new Date(currentTask.scheduledStart).getTime(), new Date(currentTask.scheduledEnd).getTime() - 5 * 60_000) : true;
   const requiredChecksDone = currentTask?.checklists?.every((item: any) => !item.isRequired || taskChecks.includes(item.id) || item.responses?.some((response: any) => response.userId === user?.id && response.completed)) ?? true;
@@ -152,16 +157,14 @@ export function CashierHomeScreen() {
         </> : <Text style={styles.muted}>No active task is scheduled right now.</Text>}
       </View>
 
-      <View style={styles.card}><View style={styles.row}><View><Text style={styles.sectionTitle}>New takeaway order</Text><Text style={styles.muted}>Menu prices and availability are live</Text></View><Text style={styles.badge}>{activeOrders.length} active</Text></View><View style={{ marginTop: 12 }}><OrderTakingInterface shopId={selectedShopId!} role="CASHIER" enabled={orderWindowActive}/></View></View>
+      {selectedShopId ? <CustomerVisitsPanel shopId={selectedShopId} role="CASHIER" enabled={orderWindowActive} refreshToken={visitRefreshVersion} onSelectOrder={(order) => void openOrder(order)}/> : null}
 
-      <View style={styles.row}><Text style={styles.sectionTitle}>Customer orders</Text><Text style={styles.muted}>{orders.length} recent</Text></View>
-      {orders.map((order) => {
+      {legacyOrders.length ? <><View style={styles.row}><Text style={styles.sectionTitle}>Unlinked historical orders</Text><Text style={styles.muted}>{legacyOrders.length} recent</Text></View>{legacyOrders.map((order) => {
         const outstanding = order.paymentCollected ? 0 : order.total != null && order.confirmedTotal != null ? Math.max(0, Number(order.total) - Number(order.confirmedTotal)) : Number(order.total ?? 0);
         const paid = order.confirmedTotal != null ? Number(order.confirmedTotal) : 0;
         const settled = order.paymentCollected || ['COMPLETED', 'PAID'].includes(order.status);
         return <Pressable key={order.id} onPress={() => void openOrder(order)} style={styles.orderCard} accessibilityRole="button" accessibilityLabel={`Order ${order.orderNumber}, ${statusLabel(order.status)}, ${money(order.total)}`}><View style={styles.row}><View style={{ flex: 1 }}><Text style={styles.orderName}>{order.customerName || `#${order.orderNumber}`}</Text><Text style={styles.muted}>#{order.orderNumber} · {statusLabel(order.status)} · {order.type === 'TAKEAWAY' ? 'Takeaway' : 'Dine-in'} · {new Date(order.createdAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}</Text>{order.customerPhone ? <Text style={styles.muted}>{order.customerPhone}</Text> : null}</View><Text style={[styles.badge, settled ? styles.badgeGreen : null]}>{settled ? 'Paid' : outstanding > 0 && paid > 0 ? 'Part paid' : 'Payment due'}</Text></View><View style={styles.row}><Text style={styles.muted}>{order.items?.length ?? 0} items · {money(order.total)}</Text><Text style={styles.amountSmall}>{settled ? 'Settled' : `${money(outstanding)} due`}</Text></View></Pressable>;
-      })}
-      {!orders.length ? <View style={styles.card}><Text style={styles.muted}>No orders have been recorded for this branch yet.</Text></View> : null}
+      })}</> : null}
     </ScrollView>
 
     <Modal visible={Boolean(selectedOrder)} animationType="slide" onRequestClose={() => setSelectedOrder(null)}>
