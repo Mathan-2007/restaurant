@@ -1,3 +1,7 @@
+import { routeParams } from '../../utils/routeParams.js';
+import { randomUUID } from 'node:crypto';
+import { Prisma, TaskStatus } from '@prisma/client';
+import type { Request } from 'express';
 import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../config/database.js';
@@ -7,53 +11,170 @@ import { ApiError, ok } from '../../utils/api.js';
 export const tasksRouter = Router();
 tasksRouter.use(requireAuth);
 
-const createTaskSchema = z.object({
-  title: z.string().trim().min(2).max(160), description: z.string().max(1000).optional(),
-  scheduledStart: z.coerce.date(), scheduledEnd: z.coerce.date(), completionMode: z.enum(['INDIVIDUAL', 'COLLABORATIVE', 'INDIVIDUAL_COPIES']).default('INDIVIDUAL'),
-  priority: z.number().int().min(1).max(5).default(2), photoRequired: z.boolean().default(false), requiredPhotoCount: z.number().int().min(1).max(10).optional(), approvalRequired: z.boolean().default(false),
-  memberIds: z.array(z.string()).optional(), checklist: z.array(z.object({ label: z.string().trim().min(1).max(200), isRequired: z.boolean().default(true) })).default([]),
-}).refine((value) => value.scheduledEnd > value.scheduledStart, { message: 'scheduledEnd must be after scheduledStart', path: ['scheduledEnd'] });
+const staffRole = z.enum(['CASHIER', 'WAITER', 'KITCHEN_STAFF']);
+const ids = z.array(z.string().min(1).max(191)).min(1).max(100);
+const targets = {
+  memberIds: ids.optional(),
+  memberRoles: z.array(staffRole).min(1).max(3).optional(),
+  allEmployees: z.literal(true).optional(),
+};
+type Targets = z.infer<z.ZodObject<typeof targets>>;
+const taskFields = {
+  title: z.string().trim().min(2).max(160), description: z.string().trim().max(1000).optional(),
+  photoRequired: z.boolean().optional(), requiredPhotoCount: z.number().int().min(1).max(10).optional(), approvalRequired: z.boolean().optional(),
+  checklist: z.array(z.object({ label: z.string().trim().min(1).max(200), isRequired: z.boolean().default(true) })).max(50).optional(),
+};
+const assignmentSchema = z.object({
+  ...taskFields, ...targets,
+  scheduledStart: z.coerce.date(), scheduledEnd: z.coerce.date(),
+  completionMode: z.enum(['INDIVIDUAL', 'COLLABORATIVE', 'INDIVIDUAL_COPIES']).optional(),
+  priority: z.number().int().min(1).max(5).optional(),
+});
+const taskInclude = {
+  members: { include: { user: { select: { id: true, fullName: true } } } },
+  checklists: { include: { responses: true }, orderBy: { sortOrder: 'asc' } },
+  photoEvidence: { select: { id: true, userId: true, createdAt: true } },
+} satisfies Prisma.TaskAssignmentInclude;
+
+function checkWindow(start: Date, end: Date) {
+  if (end <= start) throw new ApiError(400, 'End time must be after start time', 'TASK_TIME_RANGE');
+}
+
+function hasTargets(input: Targets) {
+  return Boolean(input.memberIds || input.memberRoles || input.allEmployees);
+}
+
+const activeStaff = { status: 'ACTIVE', archivedAt: null, role: { name: { in: [...staffRole.options] } } } satisfies Prisma.UserWhereInput;
+
+async function taskMembers(tx: Prisma.TransactionClient, shopId: string, input: Targets) {
+  if ([input.memberIds, input.memberRoles, input.allEmployees].filter(Boolean).length !== 1) {
+    throw new ApiError(400, 'Choose employees, roles or the entire branch', 'TASK_ASSIGNMENT_TARGET');
+  }
+  const members = await tx.employeeShopAssignment.findMany({
+    where: {
+      shopId, ...(input.memberIds ? { userId: { in: input.memberIds } } : {}),
+      user: { ...activeStaff, ...(input.memberRoles ? { role: { name: { in: input.memberRoles } } } : {}) },
+    },
+    select: { userId: true }, orderBy: { userId: 'asc' }, take: 101,
+  });
+  if (input.memberIds && members.length !== new Set(input.memberIds).size) {
+    throw new ApiError(400, 'Choose active employees assigned to this branch', 'EMPLOYEE_SHOP_FORBIDDEN');
+  }
+  if (!members.length || members.length > 100) throw new ApiError(400, 'An assignment needs between 1 and 100 employees', 'TASK_ASSIGNMENT_SIZE');
+  return members;
+}
+
+function checklistRows(checklist: z.infer<typeof assignmentSchema>['checklist'] = []) {
+  return checklist.map((item, sortOrder) => ({ ...item, sortOrder }));
+}
+
+async function taskAudit(tx: Prisma.TransactionClient, req: Request, action: string, resourceType: string, resourceId: string, afterJson?: Prisma.InputJsonValue, beforeJson?: Prisma.InputJsonValue, reason?: string) {
+  await tx.auditLog.create({ data: { shopId: routeParams(req).shopId, actorId: req.auth!.userId, module: 'TASKS', action, resourceType, resourceId, requestId: String(req.headers['x-request-id']), afterJson, beforeJson, reason } });
+}
+
+async function taskChanged(tx: Prisma.TransactionClient, shopId: string, taskId?: string) {
+  await tx.outboxEvent.create({ data: { type: 'task.updated', payload: { shopId, ...(taskId ? { taskId } : {}) } } });
+}
+
+async function lockTask(tx: Prisma.TransactionClient, shopId: string, taskId: string) {
+  await tx.$queryRaw`SELECT id FROM TaskAssignment WHERE id = ${taskId} AND shopId = ${shopId} FOR UPDATE`;
+  const task = await tx.taskAssignment.findFirst({ where: { id: taskId, shopId }, include: taskInclude });
+  if (!task) throw new ApiError(404, 'Task not found', 'TASK_NOT_FOUND');
+  return task;
+}
+
+const pageInput = z.coerce.number().int().min(1).max(10000).default(1);
+tasksRouter.get('/:shopId/assignments', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+  try {
+    const { shopId } = routeParams(req);
+    const { page, status, search } = z.object({ page: pageInput, status: z.enum(TaskStatus).optional(), search: z.string().trim().max(160).default('') }).parse(req.query);
+    const where = { shopId, status, ...(search ? { title: { contains: search } } : {}) };
+    const [items, total] = await Promise.all([
+      prisma.taskAssignment.findMany({ where, include: taskInclude, orderBy: [{ scheduledStart: 'desc' }, { id: 'desc' }], skip: (page - 1) * 20, take: 20 }),
+      prisma.taskAssignment.count({ where }),
+    ]);
+    ok(res, { items, total, page, pages: Math.ceil(total / 20) });
+  } catch (error) { next(error); }
+});
+
+tasksRouter.get('/:shopId/assignees', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+  try {
+    const { shopId } = routeParams(req);
+    const { page, search } = z.object({ page: pageInput, search: z.string().trim().max(100).default('') }).parse(req.query);
+    const where = { ...activeStaff, employeeAssignments: { some: { shopId } }, ...(search ? { fullName: { contains: search } } : {}) };
+    const [items, total] = await Promise.all([
+      prisma.user.findMany({ where, select: { id: true, fullName: true, role: { select: { name: true } } }, orderBy: [{ fullName: 'asc' }, { id: 'asc' }], skip: (page - 1) * 20, take: 20 }),
+      prisma.user.count({ where }),
+    ]);
+    ok(res, { items, total, page, pages: Math.ceil(total / 20) });
+  } catch (error) { next(error); }
+});
 
 tasksRouter.get('/:shopId', requireShop, async (req, res, next) => {
   try {
-    const tasks = await prisma.taskAssignment.findMany({ where: { shopId: req.params.shopId, ...(req.auth!.role === 'MANAGER' ? {} : { members: { some: { userId: req.auth!.userId } } }) }, include: { members: { include: { user: { select: { id: true, fullName: true } } } }, checklists: { include: { responses: true } }, photoEvidence: true }, orderBy: { scheduledStart: 'asc' } });
+    const params = routeParams(req);
+    const tasks = await prisma.taskAssignment.findMany({ where: { shopId: params.shopId, ...(['ADMIN', 'MANAGER'].includes(req.auth!.role) ? {} : { members: { some: { userId: req.auth!.userId } } }) }, include: taskInclude, orderBy: { scheduledStart: 'asc' } });
     ok(res, tasks);
   } catch (error) { next(error); }
 });
 
 tasksRouter.post('/:shopId', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
-    const input = createTaskSchema.parse(req.body);
-    if (input.memberIds?.length) {
-      const assigned = await prisma.employeeShopAssignment.findMany({ where: { shopId: req.params.shopId, userId: { in: input.memberIds } }, select: { userId: true } });
-      if (assigned.length !== input.memberIds.length) throw new ApiError(403, 'One or more employees are not assigned to this shop', 'EMPLOYEE_SHOP_FORBIDDEN');
-    }
+    const { shopId } = routeParams(req);
+    const input = assignmentSchema.parse(req.body);
+    checkWindow(input.scheduledStart, input.scheduledEnd);
     const task = await prisma.$transaction(async (tx) => {
-      const created = await tx.taskAssignment.create({ data: { shopId: req.params.shopId, title: input.title, description: input.description, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode: input.completionMode, priority: input.priority, photoRequired: input.photoRequired, requiredPhotoCount: input.requiredPhotoCount ?? 0, approvalRequired: input.approvalRequired, members: { create: (input.memberIds ?? []).map((userId) => ({ userId })) }, checklists: { create: input.checklist.map((item, sortOrder) => ({ ...item, sortOrder })) } } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'TASK_CREATED', resourceType: 'task', resourceId: created.id, requestId: String(req.headers['x-request-id']), afterJson: input } });
-      return created;
+      const members = await taskMembers(tx, shopId, input);
+      const completionMode = input.completionMode ?? (members.length > 1 ? 'COLLABORATIVE' : 'INDIVIDUAL');
+      if (completionMode === 'INDIVIDUAL' && members.length !== 1) throw new ApiError(400, 'Individual assignments need one employee', 'TASK_ASSIGNMENT_SIZE');
+      const groups = completionMode === 'INDIVIDUAL_COPIES' ? members.map((member) => [member]) : [members];
+      const assignments = groups.map((group) => ({ id: randomUUID(), group }));
+      const base = { shopId, title: input.title, description: input.description, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode, priority: input.priority, photoRequired: input.photoRequired, requiredPhotoCount: input.photoRequired ? input.requiredPhotoCount ?? 1 : 0, approvalRequired: input.approvalRequired };
+      const checklist = checklistRows(input.checklist);
+      await tx.taskAssignment.createMany({ data: assignments.map(({ id }) => ({ ...base, id })) });
+      await tx.taskAssignmentMember.createMany({ data: assignments.flatMap(({ id, group }) => group.map((member) => ({ assignmentId: id, ...member }))) });
+      if (checklist.length) await tx.taskChecklist.createMany({ data: assignments.flatMap(({ id }) => checklist.map((item) => ({ assignmentId: id, ...item }))) });
+      const assignmentIds = assignments.map(({ id }) => id);
+      await taskAudit(tx, req, 'TASK_CREATED', 'task', assignmentIds[0], { title: input.title, completionMode, assignmentIds, memberIds: members.map(({ userId }) => userId) });
+      await taskChanged(tx, shopId, assignmentIds.length === 1 ? assignmentIds[0] : undefined);
+      const created = await tx.taskAssignment.findUniqueOrThrow({ where: { id: assignmentIds[0] } });
+      return { ...created, createdCount: assignmentIds.length };
     });
     ok(res, task, 201);
   } catch (error) { next(error); }
 });
 
-const completeSchema = z.object({ checklistIds: z.array(z.string()).default([]) });
+const completeSchema = z.object({ checklistIds: z.array(z.string().min(1).max(191)).max(50).default([]) });
 tasksRouter.post('/:shopId/:taskId/complete', requireShop, async (req, res, next) => {
   try {
+    const params = routeParams(req);
     const input = completeSchema.parse(req.body);
-    const task = await prisma.taskAssignment.findFirst({
-      where: { id: req.params.taskId, shopId: req.params.shopId, members: { some: { userId: req.auth!.userId } } },
-      include: { checklists: true, photoEvidence: true },
-    });
-    if (!task) throw new ApiError(404, 'Task not found or not assigned to you', 'TASK_NOT_FOUND');
-    const requiredChecklistIds = task.checklists.filter((item) => item.isRequired).map((item) => item.id);
-    if (requiredChecklistIds.some((id) => !input.checklistIds.includes(id))) throw new ApiError(400, 'All required checklist items must be completed', 'CHECKLIST_INCOMPLETE');
-    if (task.photoRequired && task.photoEvidence.filter((photo) => photo.userId === req.auth!.userId).length < task.requiredPhotoCount) throw new ApiError(400, 'Required photo evidence is missing', 'PHOTO_REQUIRED');
+    const { shopId, taskId } = params;
+    const userId = req.auth!.userId;
     const completed = await prisma.$transaction(async (tx) => {
-      const value = await tx.taskAssignment.update({ where: { id: task.id }, data: { status: task.approvalRequired ? 'AWAITING_APPROVAL' : 'COMPLETED', completedAt: task.approvalRequired ? null : new Date(), actualStart: task.actualStart ?? new Date() } });
-      await tx.taskChecklistResponse.createMany({ data: input.checklistIds.map((checklistId) => ({ checklistId, userId: req.auth!.userId, completed: true, completedAt: new Date() })), skipDuplicates: true });
-      await tx.taskCompletionRecord.create({ data: { assignmentId: task.id, shopId: req.params.shopId, userId: req.auth!.userId } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'TASK_COMPLETED', resourceType: 'task', resourceId: task.id, requestId: String(req.headers['x-request-id']) } });
+      await tx.$queryRaw`SELECT id FROM TaskAssignment WHERE id = ${taskId} AND shopId = ${shopId} FOR UPDATE`;
+      const task = await tx.taskAssignment.findFirst({
+        where: { id: taskId, shopId, members: { some: { userId } } },
+        include: { members: true, checklists: true, photoEvidence: { where: { userId }, select: { id: true } } },
+      });
+      if (!task) throw new ApiError(404, 'Task not found or not assigned to you', 'TASK_NOT_FOUND');
+      const member = task.members.find((row) => row.userId === userId)!;
+      if (member.status === 'COMPLETED') return tx.taskAssignment.findUniqueOrThrow({ where: { id: task.id } });
+      if (['COMPLETED', 'CANCELLED', 'REJECTED', 'AWAITING_APPROVAL'].includes(task.status)) throw new ApiError(409, 'Task is closed', 'TASK_CLOSED');
+      if (task.scheduledStart > new Date()) throw new ApiError(409, 'Task is not scheduled to start yet', 'TASK_NOT_STARTED');
+      const ids = new Set(input.checklistIds);
+      if ([...ids].some((id) => !task.checklists.some((item) => item.id === id))) throw new ApiError(400, 'Select checklist items from this task', 'CHECKLIST_INVALID');
+      if (task.checklists.some((item) => item.isRequired && !ids.has(item.id))) throw new ApiError(400, 'All required checklist items must be completed', 'CHECKLIST_INCOMPLETE');
+      if (task.photoRequired && task.photoEvidence.length < Math.max(1, task.requiredPhotoCount)) throw new ApiError(400, 'Required photo evidence is missing', 'PHOTO_REQUIRED');
+      const now = new Date();
+      await tx.taskAssignmentMember.update({ where: { id: member.id }, data: { status: 'COMPLETED' } });
+      if (ids.size) await tx.taskChecklistResponse.createMany({ data: [...ids].map((checklistId) => ({ checklistId, userId, completed: true, completedAt: now })), skipDuplicates: true });
+      await tx.taskCompletionRecord.create({ data: { assignmentId: task.id, shopId, userId } });
+      const remaining = task.members.some((row) => row.userId !== userId && row.status !== 'COMPLETED');
+      const status = remaining ? 'IN_PROGRESS' : task.approvalRequired ? 'AWAITING_APPROVAL' : 'COMPLETED';
+      const value = await tx.taskAssignment.update({ where: { id: task.id }, data: { status, completedAt: status === 'COMPLETED' ? now : null, actualStart: task.actualStart ?? now } });
+      await taskAudit(tx, req, remaining ? 'TASK_MEMBER_COMPLETED' : 'TASK_COMPLETED', 'task', task.id, { status });
+      await taskChanged(tx, shopId, task.id);
       return value;
     });
     ok(res, completed);
@@ -62,25 +183,31 @@ tasksRouter.post('/:shopId/:taskId/complete', requireShop, async (req, res, next
 
 tasksRouter.patch('/:shopId/:taskId', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
-    const input = createTaskSchema.partial().parse(req.body);
-    const task = await prisma.taskAssignment.findFirst({ where: { id: req.params.taskId, shopId: req.params.shopId } });
-    if (!task) throw new ApiError(404, 'Task not found', 'TASK_NOT_FOUND');
-    if (task.status === 'COMPLETED') throw new ApiError(409, 'Completed task history cannot be modified', 'TASK_COMPLETED');
-    if (input.memberIds?.length) {
-      const assigned = await prisma.employeeShopAssignment.findMany({ where: { shopId: req.params.shopId, userId: { in: input.memberIds } }, select: { userId: true } });
-      if (assigned.length !== new Set(input.memberIds).size) throw new ApiError(403, 'One or more employees are outside this shop', 'EMPLOYEE_SHOP_FORBIDDEN');
-    }
+    const { shopId, taskId } = routeParams(req);
+    const input = assignmentSchema.partial().parse(req.body);
     const updated = await prisma.$transaction(async (tx) => {
-      const value = await tx.taskAssignment.update({ where: { id: task.id }, data: { ...(input.title ? { title: input.title } : {}), ...(input.description !== undefined ? { description: input.description } : {}), ...(input.scheduledStart ? { scheduledStart: input.scheduledStart } : {}), ...(input.scheduledEnd ? { scheduledEnd: input.scheduledEnd } : {}), ...(input.priority ? { priority: input.priority } : {}), ...(input.photoRequired !== undefined ? { photoRequired: input.photoRequired } : {}), ...(input.requiredPhotoCount !== undefined ? { requiredPhotoCount: input.requiredPhotoCount } : {}), ...(input.approvalRequired !== undefined ? { approvalRequired: input.approvalRequired } : {}) } });
-      if (input.memberIds) {
-        await tx.taskAssignmentMember.deleteMany({ where: { assignmentId: task.id } });
-        await tx.taskAssignmentMember.createMany({ data: input.memberIds.map((userId) => ({ assignmentId: task.id, userId })) });
+      const task = await lockTask(tx, shopId, taskId);
+      if (!['SCHEDULED', 'AVAILABLE', 'OVERDUE'].includes(task.status) || task.actualStart || task.photoEvidence.length) {
+        throw new ApiError(409, 'Tasks with recorded work cannot be edited', 'TASK_EDIT_STATE');
+      }
+      const scheduledStart = input.scheduledStart ?? task.scheduledStart;
+      const scheduledEnd = input.scheduledEnd ?? task.scheduledEnd;
+      checkWindow(scheduledStart, scheduledEnd);
+      const members = hasTargets(input) ? await taskMembers(tx, shopId, input) : null;
+      const completionMode = input.completionMode ?? task.completionMode;
+      if (completionMode !== 'COLLABORATIVE' && (members?.length ?? task.members.length) !== 1) throw new ApiError(400, 'An individual task needs one employee. Create a new set of copies to assign several employees.', 'TASK_ASSIGNMENT_SIZE');
+      if (members) {
+        await tx.taskAssignmentMember.deleteMany({ where: { assignmentId: taskId } });
+        await tx.taskAssignmentMember.createMany({ data: members.map((member) => ({ assignmentId: taskId, ...member })) });
       }
       if (input.checklist) {
-        await tx.taskChecklist.deleteMany({ where: { assignmentId: task.id } });
-        await tx.taskChecklist.createMany({ data: input.checklist.map((item, sortOrder) => ({ assignmentId: task.id, label: item.label, isRequired: item.isRequired, sortOrder })) });
+        await tx.taskChecklist.deleteMany({ where: { assignmentId: taskId } });
+        if (input.checklist.length) await tx.taskChecklist.createMany({ data: checklistRows(input.checklist).map((item) => ({ assignmentId: taskId, ...item })) });
       }
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'TASK_UPDATED', resourceType: 'task', resourceId: task.id, requestId: String(req.headers['x-request-id']), beforeJson: task, afterJson: input } });
+      const photoRequired = input.photoRequired ?? task.photoRequired;
+      const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { title: input.title, description: input.description, scheduledStart, scheduledEnd, completionMode, priority: input.priority, photoRequired, requiredPhotoCount: photoRequired ? input.requiredPhotoCount ?? Math.max(1, task.requiredPhotoCount) : 0, approvalRequired: input.approvalRequired }, include: taskInclude });
+      await taskAudit(tx, req, 'TASK_UPDATED', 'task', taskId, JSON.parse(JSON.stringify(value)), JSON.parse(JSON.stringify(task)));
+      await taskChanged(tx, shopId, taskId);
       return value;
     });
     ok(res, updated);
@@ -89,13 +216,14 @@ tasksRouter.patch('/:shopId/:taskId', requireRole('MANAGER'), requireShop, async
 
 tasksRouter.post('/:shopId/:taskId/cancel', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
+    const { shopId, taskId } = routeParams(req);
     const input = z.object({ reason: z.string().trim().min(3).max(300) }).parse(req.body);
-    const task = await prisma.taskAssignment.findFirst({ where: { id: req.params.taskId, shopId: req.params.shopId } });
-    if (!task) throw new ApiError(404, 'Task not found', 'TASK_NOT_FOUND');
-    if (task.status === 'COMPLETED') throw new ApiError(409, 'Completed history cannot be cancelled silently', 'TASK_COMPLETED');
     const updated = await prisma.$transaction(async (tx) => {
-      const value = await tx.taskAssignment.update({ where: { id: task.id }, data: { status: 'CANCELLED' } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'TASK_CANCELLED', resourceType: 'task', resourceId: task.id, requestId: String(req.headers['x-request-id']), beforeJson: task, afterJson: { status: 'CANCELLED', reason: input.reason } } });
+      const task = await lockTask(tx, shopId, taskId);
+      if (['COMPLETED', 'REJECTED', 'CANCELLED'].includes(task.status)) throw new ApiError(409, 'This task is closed', 'TASK_CLOSED');
+      const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { status: 'CANCELLED' } });
+      await taskAudit(tx, req, 'TASK_CANCELLED', 'task', taskId, { status: value.status }, { status: task.status }, input.reason);
+      await taskChanged(tx, shopId, taskId);
       return value;
     });
     ok(res, updated);
@@ -104,12 +232,16 @@ tasksRouter.post('/:shopId/:taskId/cancel', requireRole('MANAGER'), requireShop,
 
 tasksRouter.post('/:shopId/:taskId/duplicate', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
-    const input = z.object({ scheduledStart: z.coerce.date(), scheduledEnd: z.coerce.date() }).parse(req.body);
-    const task = await prisma.taskAssignment.findFirst({ where: { id: req.params.taskId, shopId: req.params.shopId }, include: { members: true, checklists: true } });
-    if (!task) throw new ApiError(404, 'Task not found', 'TASK_NOT_FOUND');
+    const { shopId, taskId } = routeParams(req);
+    const input = z.object({ scheduledStart: z.coerce.date(), scheduledEnd: z.coerce.date(), ...targets }).parse(req.body);
+    checkWindow(input.scheduledStart, input.scheduledEnd);
     const duplicated = await prisma.$transaction(async (tx) => {
-      const value = await tx.taskAssignment.create({ data: { shopId: req.params.shopId, title: `${task.title} Copy`, description: task.description, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode: task.completionMode, priority: task.priority, photoRequired: task.photoRequired, requiredPhotoCount: task.requiredPhotoCount, approvalRequired: task.approvalRequired, members: { create: task.members.map((member) => ({ userId: member.userId })) }, checklists: { create: task.checklists.map((item) => ({ label: item.label, isRequired: item.isRequired, sortOrder: item.sortOrder })) } } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'TASK_DUPLICATED', resourceType: 'task', resourceId: value.id, requestId: String(req.headers['x-request-id']), afterJson: { sourceTaskId: task.id } } });
+      const task = await lockTask(tx, shopId, taskId);
+      const members = await taskMembers(tx, shopId, hasTargets(input) ? input : { memberIds: task.members.map(({ userId }) => userId) });
+      const completionMode = members.length > 1 ? 'COLLABORATIVE' : 'INDIVIDUAL';
+      const value = await tx.taskAssignment.create({ data: { shopId, title: `${task.title.slice(0, 155)} copy`, description: task.description, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode, priority: task.priority, photoRequired: task.photoRequired, requiredPhotoCount: task.requiredPhotoCount, approvalRequired: task.approvalRequired, members: { create: members }, checklists: { create: task.checklists.map(({ label, isRequired, sortOrder }) => ({ label, isRequired, sortOrder })) } } });
+      await taskAudit(tx, req, 'TASK_DUPLICATED', 'task', value.id, { sourceTaskId: taskId });
+      await taskChanged(tx, shopId, value.id);
       return value;
     });
     ok(res, duplicated, 201);
@@ -118,62 +250,126 @@ tasksRouter.post('/:shopId/:taskId/duplicate', requireRole('MANAGER'), requireSh
 
 tasksRouter.post('/:shopId/:taskId/approve', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
-    const input = z.object({ decision: z.enum(['APPROVE', 'REJECT']), reason: z.string().trim().max(300).optional() }).parse(req.body);
-    const task = await prisma.taskAssignment.findFirst({ where: { id: req.params.taskId, shopId: req.params.shopId } });
-    if (!task) throw new ApiError(404, 'Task not found', 'TASK_NOT_FOUND');
-    if (task.status !== 'AWAITING_APPROVAL') throw new ApiError(409, 'Task is not awaiting approval', 'TASK_APPROVAL_STATE');
+    const { shopId, taskId } = routeParams(req);
+    const input = z.object({ decision: z.enum(['APPROVE', 'REJECT']), reason: z.string().trim().min(3).max(300).optional() }).parse(req.body);
+    if (input.decision === 'REJECT' && !input.reason) throw new ApiError(400, 'Explain why the task was rejected', 'TASK_REASON_REQUIRED');
     const updated = await prisma.$transaction(async (tx) => {
-      const value = await tx.taskAssignment.update({ where: { id: task.id }, data: { status: input.decision === 'APPROVE' ? 'COMPLETED' : 'REJECTED', completedAt: input.decision === 'APPROVE' ? new Date() : null } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: input.decision === 'APPROVE' ? 'TASK_APPROVED' : 'TASK_REJECTED', resourceType: 'task', resourceId: task.id, requestId: String(req.headers['x-request-id']), beforeJson: task, afterJson: input } });
+      const task = await lockTask(tx, shopId, taskId);
+      if (task.status !== 'AWAITING_APPROVAL') throw new ApiError(409, 'Task is not awaiting approval', 'TASK_APPROVAL_STATE');
+      const approved = input.decision === 'APPROVE';
+      const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { status: approved ? 'COMPLETED' : 'REJECTED', completedAt: approved ? new Date() : null } });
+      await taskAudit(tx, req, approved ? 'TASK_APPROVED' : 'TASK_REJECTED', 'task', taskId, { status: value.status }, { status: task.status }, input.reason);
+      await taskChanged(tx, shopId, taskId);
       return value;
     });
     ok(res, updated);
   } catch (error) { next(error); }
 });
 
-const templateSchema = z.object({ title: z.string().trim().min(2).max(160), description: z.string().max(1000).optional(), recurrence: z.enum(['NONE', 'DAILY', 'WEEKLY', 'CUSTOM']).default('NONE'), photoRequired: z.boolean().default(false), requiredPhotoCount: z.number().int().min(1).max(10).optional(), approvalRequired: z.boolean().default(false), checklist: z.array(z.object({ label: z.string().trim().min(1).max(200), isRequired: z.boolean().default(true) })).default([]) });
+const templateSchema = z.object({ ...taskFields, recurrence: z.enum(['NONE', 'DAILY', 'WEEKLY', 'CUSTOM']).optional() });
+const templateInclude = { checklists: { orderBy: { sortOrder: 'asc' } }, schedules: { orderBy: { startsAt: 'desc' }, take: 20 } } satisfies Prisma.TaskTemplateInclude;
+
+async function lockTemplate(tx: Prisma.TransactionClient, shopId: string, templateId: string) {
+  await tx.$queryRaw`SELECT id FROM TaskTemplate WHERE id = ${templateId} AND shopId = ${shopId} FOR UPDATE`;
+  const template = await tx.taskTemplate.findFirst({ where: { id: templateId, shopId } });
+  if (!template) throw new ApiError(404, 'Template not found', 'TASK_TEMPLATE_NOT_FOUND');
+  return template;
+}
 
 tasksRouter.get('/:shopId/templates', requireRole('MANAGER'), requireShop, async (req, res, next) => {
-  try { ok(res, await prisma.taskTemplate.findMany({ where: { shopId: req.params.shopId, active: true }, include: { checklists: true, schedules: true }, orderBy: { createdAt: 'desc' } })); } catch (error) { next(error); }
+  try {
+    const { shopId } = routeParams(req);
+    ok(res, await prisma.taskTemplate.findMany({ where: { shopId, active: req.query.archived !== 'true' }, include: templateInclude, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] }));
+  } catch (error) { next(error); }
 });
 
 tasksRouter.post('/:shopId/templates', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
+    const { shopId } = routeParams(req);
     const input = templateSchema.parse(req.body);
     const template = await prisma.$transaction(async (tx) => {
-      const value = await tx.taskTemplate.create({ data: { shopId: req.params.shopId, title: input.title, description: input.description, recurrence: input.recurrence, photoRequired: input.photoRequired, requiredPhotoCount: input.requiredPhotoCount || 0, approvalRequired: input.approvalRequired, checklists: { create: input.checklist.map((item, sortOrder) => ({ label: item.label, isRequired: item.isRequired, sortOrder })) } } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'TASK_TEMPLATE_CREATED', resourceType: 'task_template', resourceId: value.id, requestId: String(req.headers['x-request-id']), afterJson: input } });
+      const value = await tx.taskTemplate.create({ data: { shopId, title: input.title, description: input.description, recurrence: input.recurrence, photoRequired: input.photoRequired, requiredPhotoCount: input.photoRequired ? input.requiredPhotoCount ?? 1 : 0, approvalRequired: input.approvalRequired, checklists: { create: checklistRows(input.checklist) } } });
+      await taskAudit(tx, req, 'TASK_TEMPLATE_CREATED', 'task_template', value.id, input);
+      await taskChanged(tx, shopId);
       return value;
     });
     ok(res, template, 201);
   } catch (error) { next(error); }
 });
 
-tasksRouter.post('/:shopId/templates/:templateId/archive', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+tasksRouter.patch('/:shopId/templates/:templateId', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
-    const template = await prisma.taskTemplate.findFirst({ where: { id: req.params.templateId, shopId: req.params.shopId } });
-    if (!template) throw new ApiError(404, 'Template not found', 'TASK_TEMPLATE_NOT_FOUND');
-    const archived = await prisma.$transaction(async (tx) => {
-      const value = await tx.taskTemplate.update({ where: { id: template.id }, data: { active: false } });
-      await tx.taskSchedule.updateMany({ where: { templateId: template.id }, data: { active: false } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'TASK_TEMPLATE_ARCHIVED', resourceType: 'task_template', resourceId: template.id, requestId: String(req.headers['x-request-id']), beforeJson: template, afterJson: { active: false } } });
+    const { shopId, templateId } = routeParams(req);
+    const input = templateSchema.partial().parse(req.body);
+    const updated = await prisma.$transaction(async (tx) => {
+      const template = await lockTemplate(tx, shopId, templateId);
+      if (!template.active) throw new ApiError(409, 'Restore the template before editing', 'TASK_TEMPLATE_ARCHIVED');
+      if (input.recurrence && input.recurrence !== template.recurrence && await tx.taskSchedule.count({ where: { templateId, active: true } })) {
+        throw new ApiError(409, 'Stop active schedules before changing how often the task repeats', 'TASK_SCHEDULE_ACTIVE');
+      }
+      const before = await tx.taskTemplateChecklist.findMany({ where: { templateId }, orderBy: { sortOrder: 'asc' } });
+      if (input.checklist) {
+        await tx.taskTemplateChecklist.deleteMany({ where: { templateId } });
+        if (input.checklist.length) await tx.taskTemplateChecklist.createMany({ data: checklistRows(input.checklist).map((item) => ({ templateId, ...item })) });
+      }
+      const photoRequired = input.photoRequired ?? template.photoRequired;
+      const value = await tx.taskTemplate.update({ where: { id: templateId }, data: { title: input.title, description: input.description, recurrence: input.recurrence, photoRequired, requiredPhotoCount: photoRequired ? input.requiredPhotoCount ?? Math.max(1, template.requiredPhotoCount) : 0, approvalRequired: input.approvalRequired }, include: { checklists: { orderBy: { sortOrder: 'asc' } } } });
+      await taskAudit(tx, req, 'TASK_TEMPLATE_UPDATED', 'task_template', templateId, JSON.parse(JSON.stringify(value)), JSON.parse(JSON.stringify({ ...template, checklists: before })));
+      await taskChanged(tx, shopId);
       return value;
     });
-    ok(res, archived);
+    ok(res, updated);
   } catch (error) { next(error); }
 });
 
+for (const action of ['archive', 'restore'] as const) {
+  tasksRouter.post(`/:shopId/templates/:templateId/${action}`, requireRole('MANAGER'), requireShop, async (req, res, next) => {
+    try {
+      const { shopId, templateId } = routeParams(req);
+      const active = action === 'restore';
+      const result = await prisma.$transaction(async (tx) => {
+        const template = await lockTemplate(tx, shopId, templateId);
+        if (template.active === active) return template;
+        const value = await tx.taskTemplate.update({ where: { id: templateId }, data: { active } });
+        if (!active) await tx.taskSchedule.updateMany({ where: { templateId, shopId, active: true }, data: { active: false } });
+        await taskAudit(tx, req, active ? 'TASK_TEMPLATE_RESTORED' : 'TASK_TEMPLATE_ARCHIVED', 'task_template', templateId, { active }, { active: template.active });
+        await taskChanged(tx, shopId);
+        return value;
+      });
+      ok(res, result);
+    } catch (error) { next(error); }
+  });
+}
+
 tasksRouter.post('/:shopId/templates/:templateId/schedule', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
-    const input = z.object({ startsAt: z.coerce.date(), endsAt: z.coerce.date(), recurrenceRule: z.string().max(300).optional() }).parse(req.body);
-    if (input.endsAt <= input.startsAt) throw new ApiError(400, 'Schedule end must be after start', 'INVALID_SCHEDULE');
-    const template = await prisma.taskTemplate.findFirst({ where: { id: req.params.templateId, shopId: req.params.shopId, active: true } });
-    if (!template) throw new ApiError(404, 'Template not found', 'TASK_TEMPLATE_NOT_FOUND');
+    const { shopId, templateId } = routeParams(req);
+    const input = z.object({ startsAt: z.coerce.date(), endsAt: z.coerce.date(), recurrenceRule: z.string().regex(/^EVERY_DAYS:(?:[1-9]|[1-9][0-9]|[12][0-9]{2}|3[0-5][0-9]|36[0-5])$/).optional(), ...targets }).parse(req.body);
+    checkWindow(input.startsAt, input.endsAt);
     const schedule = await prisma.$transaction(async (tx) => {
-      const value = await tx.taskSchedule.create({ data: { templateId: template.id, shopId: req.params.shopId, startsAt: input.startsAt, endsAt: input.endsAt, recurrenceRule: input.recurrenceRule } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'TASK_SCHEDULE_CREATED', resourceType: 'task_schedule', resourceId: value.id, requestId: String(req.headers['x-request-id']), afterJson: input } });
+      const template = await lockTemplate(tx, shopId, templateId);
+      if (!template.active) throw new ApiError(409, 'Restore the template before scheduling', 'TASK_TEMPLATE_ARCHIVED');
+      if ((template.recurrence === 'CUSTOM') !== Boolean(input.recurrenceRule)) throw new ApiError(400, 'Custom schedules need a day interval', 'INVALID_SCHEDULE');
+      const members = await taskMembers(tx, shopId, input);
+      const value = await tx.taskSchedule.create({ data: { templateId, shopId, startsAt: input.startsAt, endsAt: input.endsAt, recurrenceRule: input.recurrenceRule, memberIds: members.map(({ userId }) => userId), nextOccurrenceAt: input.startsAt } });
+      await taskAudit(tx, req, 'TASK_SCHEDULE_CREATED', 'task_schedule', value.id, JSON.parse(JSON.stringify(value)));
+      await taskChanged(tx, shopId);
       return value;
     });
     ok(res, schedule, 201);
+  } catch (error) { next(error); }
+});
+
+tasksRouter.post('/:shopId/templates/:templateId/schedules/:scheduleId/cancel', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+  try {
+    const { shopId, templateId, scheduleId } = routeParams(req);
+    const schedule = await prisma.$transaction(async (tx) => {
+      const result = await tx.taskSchedule.updateMany({ where: { id: scheduleId, shopId, templateId, active: true }, data: { active: false } });
+      if (!result.count) throw new ApiError(404, 'Active schedule not found', 'TASK_SCHEDULE_NOT_FOUND');
+      await taskAudit(tx, req, 'TASK_SCHEDULE_CANCELLED', 'task_schedule', scheduleId, { active: false }, { active: true });
+      await taskChanged(tx, shopId);
+      return tx.taskSchedule.findUniqueOrThrow({ where: { id: scheduleId } });
+    });
+    ok(res, schedule);
   } catch (error) { next(error); }
 });

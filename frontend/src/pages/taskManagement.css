@@ -1,0 +1,31 @@
+.task-workspace { display: grid; gap: 16px; min-width: 0; }
+.task-workspace > .operation-page-heading { margin-bottom: 0; }
+.task-workspace [aria-pressed='true'] { background: #fff1e7; border-color: #c2410c; color: #9a3412; }
+.task-editor { scroll-margin-top: 16px; }
+.task-input-group { display: grid; gap: 10px; padding: 12px; border: 1px solid #e6e6e0; border-radius: 8px; min-width: 0; }
+.task-input-group legend { padding-inline: 4px; font-weight: 650; }
+.task-input-group > button { justify-self: start; }
+.task-input-group label { overflow-wrap: anywhere; }
+.task-input-group label:has(> input[type='checkbox']) { display: flex; align-items: center; gap: 8px; min-height: 36px; }
+.task-input-group input[type='checkbox'] { width: 18px; height: 18px; flex-shrink: 0; accent-color: #c2410c; }
+.task-option-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 4px 14px; }
+.task-option-list small { color: #5c665e; }
+.task-check-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: end; gap: 8px; }
+.task-pagination { padding: 10px 16px; }
+.task-records { padding-inline: 16px; }
+.task-record { border-top: 1px solid #ecece5; overflow-wrap: anywhere; }
+.task-record > summary { padding: 12px 0; cursor: pointer; }
+.task-record > summary > small { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: #5c665e; margin-top: 4px; }
+.task-record > summary > .status-chip { display: inline-block; margin-left: 4px; }
+.task-record-body { display: grid; gap: 10px; padding-bottom: 12px; }
+.task-evidence { display: grid; gap: 6px; }
+.task-evidence:empty { display: none; }
+.task-evidence ul, .task-record-body ul { margin: 0; padding-left: 22px; list-style: disc; }
+.task-evidence a { color: #9a3412; text-decoration: underline; text-underline-offset: 2px; }
+.task-evidence a svg { display: inline; vertical-align: text-bottom; }
+.task-schedule { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px; background: #f8f8f5; border-radius: 8px; }
+.task-schedule span { display: block; color: #5c665e; }
+@media (max-width: 560px) {
+  .task-check-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .task-check-row > label:first-child { grid-column: 1 / -1; }
+}

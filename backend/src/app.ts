@@ -27,7 +27,7 @@ export const app = express();
 const allowedOrigins = env.CORS_ORIGIN.split(',').map((value) => value.trim()).filter(Boolean);
 const corsOptions: CorsOptions = {
   credentials: true,
-  methods: ['GET', 'POST', 'PATCH', 'DELETE'],
+  methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'],
   origin(origin, callback) {
     if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
     callback(new Error('Origin is not allowed by CORS'));
@@ -47,9 +47,18 @@ app.use(cookieParser());
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 
-app.get('/health', async (_req, res, next) => {
-  try { await prisma.$queryRaw`SELECT 1`; res.json({ success: true, data: { status: 'healthy', database: 'ready', timestamp: new Date().toISOString() } }); }
-  catch (error) { next(error); }
+app.get('/livez', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ success: true, data: { status: 'alive' } });
+});
+app.get(['/health', '/readyz'], async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    res.json({ success: true, data: { status: 'healthy', database: 'ready', timestamp: new Date().toISOString() } });
+  } catch {
+    res.status(503).json({ success: false, error: { code: 'DATABASE_NOT_READY', message: 'Database unavailable' } });
+  }
 });
 
 app.use('/api/auth', csrfProtect, authRouter);

@@ -1,6 +1,13 @@
+import { TaskManagementPage } from './TaskManagementPage'
+import { TeamPage } from './TeamPage'
+import { InventoryAccounting } from './InventoryAccounting'
+import { RemainingFoodPage } from './RemainingFoodPage'
+import { useState } from 'react'
+import { reportDates, reportRanges } from '../services/reportDates'
+import { ErrorNotice, LoadState } from '../components/Operations'
+import { post, apiClient, getApiUrl } from '../services/apiClient'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bell, Coins, ReceiptText, Search, Store, UtensilsCrossed, Warehouse } from 'lucide-react'
-import { apiClient } from '../services/apiClient'
 
 const api = apiClient
 
@@ -8,19 +15,73 @@ function PageHeader({ title, subtitle, action }: { title: string; subtitle: stri
   return <div className="operation-page-heading"><div><p className="eyebrow">Operations</p><h2>{title}</h2><span>{subtitle}</span></div>{action && <button className="primary-button compact">{action}</button>}</div>
 }
 
-export function ManagerPages({ shopId, page }: { shopId: string; page: string }) {
-  const query = useQuery({ queryKey: ['manager-page', shopId, page], queryFn: () => page === 'Reports' ? api(`/api/reports/${shopId}/sales`) : page === 'Shops' ? api('/api/shops') : page === 'Employees' ? api(`/api/employees/${shopId}?limit=50`) : page === 'Menu' ? api(`/api/menu/${shopId}`) : page === 'Inventory' ? api(`/api/inventory/${shopId}`) : page === 'Orders' ? api(`/api/orders/${shopId}?limit=50`) : page === 'Tasks' ? api(`/api/tasks/${shopId}`) : api(`/api/shops/${shopId}/settings`) })
+type ReportBranch = { timezone?: string; settings?: { currency?: string } | null }
 
-  if (page === 'Reports') return <><PageHeader title="Reports & analytics" subtitle="Database-driven sales and operations reporting" action="Export CSV" /><section className="metric-grid"><article className="metric-card"><p>Revenue</p><strong>₹{query.data?.revenue || '0.00'}</strong></article><article className="metric-card"><p>Orders</p><strong>{query.data?.orderCount || 0}</strong></article><article className="metric-card"><p>Average order</p><strong>₹{query.data?.averageOrderValue || '0.00'}</strong></article></section><article className="panel data-panel"><div className="panel-heading"><h2>Payment methods</h2></div><div className="directory-list">{query.data?.paymentMethods?.map((row: any) => <div className="directory-row" key={row.methodCode}><Coins size={18} /><div><strong>{row.methodCode}</strong><small>{row._count._all} payments</small></div><b>₹{Number(row._sum.amount || 0).toFixed(2)}</b></div>) || <div className="empty-state">No payment data in this period.</div>}</div></article></>
+function ManagerSalesReport({ shopId, branch }: { shopId: string; branch?: ReportBranch }) {
+  const [range, setRange] = useState('today')
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+  const [asOf, setAsOf] = useState(() => new Date())
+  const timezone = branch?.timezone ?? 'Asia/Kolkata'
+  const currency = branch?.settings?.currency ?? 'INR'
+  const valid = range !== 'custom' || Boolean(from && to && from <= to)
+  const dates = valid ? reportDates(range, from, to, asOf, timezone) : null
+  const filters = dates && new URLSearchParams({ start: dates.start.toISOString(), end: dates.end.toISOString() })
+  const query = useQuery({
+    queryKey: ['manager-page', shopId, 'Reports', filters?.toString()], enabled: valid,
+    queryFn: () => api<{
+      revenue: string; orderCount: number; averageOrderValue: string; legacyOrders: number;
+      paymentMethods: { methodCode: string; _count: { _all: number }; _sum: { amount: string | null } }[];
+    }>(`/api/reports/${shopId}/sales?${filters}`),
+  })
+  const money = new Intl.NumberFormat(undefined, { style: 'currency', currency })
+  return <>
+    <PageHeader title="Reports & analytics" subtitle="Recognized gross sales and payment collections for this branch" />
+    <div className="admin-toolbar">
+      <label>Date range<select value={range} onChange={(event) => { setRange(event.target.value); setAsOf(new Date()) }}>
+        {reportRanges.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+      </select></label>
+      {range === 'custom' && <>
+        <label>Start date<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
+        <label>End date<input type="date" value={to} min={from || undefined} onChange={(event) => setTo(event.target.value)} /></label>
+      </>}
+      <span>Reporting timezone {timezone}</span>
+      <button className="secondary-button" onClick={() => setAsOf(new Date())} disabled={!valid}>Refresh totals</button>
+    </div>
+    {!valid && <p role="status">Choose a valid start and end date.</p>}
+    {valid && <LoadState loading={query.isLoading} error={query.error} empty={!query.data} emptyMessage="No sales report for this period.">
+      {query.data && <>
+        {query.data.legacyOrders > 0 && <p role="status">{query.data.legacyOrders} older paid or completed orders lack a recognition record. Their sales are excluded.</p>}
+        <section className="metric-grid">
+          <article className="metric-card"><p>Recognized gross sales</p><strong>{money.format(Number(query.data.revenue))}</strong></article>
+          <article className="metric-card"><p>Recognized orders</p><strong>{query.data.orderCount}</strong></article>
+          <article className="metric-card"><p>Average order</p><strong>{money.format(Number(query.data.averageOrderValue))}</strong></article>
+        </section>
+        <article className="panel data-panel">
+          <div className="panel-heading"><h2>Payment collections</h2><a href={`${getApiUrl()}/api/operations/${shopId}/reports/sales.csv?${filters}`}>Download sales CSV</a></div>
+          <div className="directory-list">{query.data.paymentMethods.length ? query.data.paymentMethods.map((row) =>
+            <div className="directory-row" key={row.methodCode}><Coins size={18} /><div><strong>{row.methodCode}</strong><small>{row._count._all} payments</small></div><b>{money.format(Number(row._sum.amount ?? 0))}</b></div>
+          ) : <div className="empty-state">No collections in this period.</div>}</div>
+        </article>
+      </>}
+    </LoadState>}
+    {query.isError && <button className="secondary-button" onClick={() => void query.refetch()}>Retry report</button>}
+  </>
+}
 
-  if (page === 'Shops') return <><PageHeader title="Assigned shops" subtitle="Switch to an authorized branch" /><div className="shop-grid">{query.data?.map((shop: any) => <article className="shop-card" key={shop.id}><div className="shop-icon"><Store /></div><h3>{shop.name}</h3><p>{shop.code}</p><span className={shop.isOpen ? 'status-chip' : 'status-chip danger'}>{shop.isOpen ? 'Open' : 'Closed'}</span></article>)}</div></>
+export function ManagerPages({ shopId, page, onSelectShop, isAdmin = false, branch }: { shopId: string; page: string; onSelectShop: (id: string) => void; isAdmin?: boolean; branch?: ReportBranch }) {
+  const query = useQuery({ queryKey: ['manager-page', shopId, page], enabled: page === 'Shops', queryFn: () => api('/api/shops') })
 
-  if (page === 'Employees') return <><PageHeader title="Employees" subtitle="Assignments, shifts, roles and activity" action="Add employee" /><EmployeeDirectory shopId={shopId} /></>
-  if (page === 'Menu') return <><PageHeader title="Menu management" subtitle="Prices, availability, variants and add-ons" action="Add item" /><MenuManager shopId={shopId} /></>
-  if (page === 'Tasks') return <><PageHeader title="Tasks & schedules" subtitle="Create, assign and approve operational work" action="Create task" /><TaskManager shopId={shopId} /></>
-  if (page === 'Inventory') return <><PageHeader title="Inventory" subtitle="Stock levels, purchases, usage and wastage" action="Add stock" /><InventoryManager shopId={shopId} /></>
+  if (page === 'Reports') return <ManagerSalesReport key={shopId} shopId={shopId} branch={branch} />
+
+  if (page === 'Shops') return <><PageHeader title="Assigned shops" subtitle="Switch to an authorized branch" /><div className="shop-grid">{query.data?.map((shop: any) => <article className="shop-card" key={shop.id}><div className="shop-icon"><Store /></div><h3>{shop.name}</h3><p>{shop.code}</p><button onClick={() => onSelectShop(shop.id)}>Select branch</button><span className={shop.isOpen ? 'status-chip' : 'status-chip danger'}>{shop.isOpen ? 'Open' : 'Closed'}</span></article>)}</div></>
+
+  if (page === 'Employees') return <><PageHeader title="Employees" subtitle="Employee accounts and shift schedules" /><TeamPage shopId={shopId} /></>
+  if (page === 'Menu') return <><PageHeader title="Menu management" subtitle="Prices, availability, variants and add-ons"  /><MenuManager shopId={shopId} /></>
+  if (page === 'Tasks') return <TaskManagementPage shopId={shopId} />
+  if (page === 'Inventory') return <><PageHeader title="Inventory" subtitle="Ingredient movements, valuation and recipes" /><InventoryAccounting shopId={shopId} isAdmin={isAdmin} /></>
   if (page === 'Orders') return <><PageHeader title="Orders" subtitle="Monitor every branch order and revision" /><OrderMonitor shopId={shopId} /></>
-  return <><PageHeader title="Shop settings" subtitle="Hours, tax, availability and operational policies" action="Save settings" /><ShopSettings shopId={shopId} /></>
+  return <><PageHeader title="Shop settings" subtitle="Hours, tax, availability and operational policies"  /><ShopSettings shopId={shopId} /></>
 }
 
 export function EmployeeDirectory({ shopId }: { shopId: string }) {
@@ -28,9 +89,54 @@ export function EmployeeDirectory({ shopId }: { shopId: string }) {
   return <article className="panel data-panel"><div className="panel-heading"><h2>Team</h2><label className="search-field"><Search size={16}/><input placeholder="Search employee" /></label></div><div className="directory-list">{query.data?.items?.map((employee: any) => <div className="directory-row" key={employee.id}><div className="avatar">{employee.fullName[0]}</div><div><strong>{employee.fullName}</strong><small>{employee.email} · {employee.role.name.replace('_', ' ')}</small></div><span className={employee.status === 'ACTIVE' ? 'status-chip' : 'status-chip danger'}>{employee.status}</span></div>) || <div className="empty-state">No employees found.</div>}</div></article>
 }
 
+type ManagedItem = { id: string; name: string; description?: string; price: string; soldOut: boolean }
+type ManagedCategory = { id: string; name: string; items: ManagedItem[] }
+
 export function MenuManager({ shopId }: { shopId: string }) {
-  const query = useQuery({ queryKey: ['menu-manager', shopId], queryFn: () => api(`/api/menu/${shopId}`) })
-  return <article className="panel data-panel"><div className="panel-heading"><h2>Categories & items</h2></div><div className="menu-grid">{query.data?.map((category: any) => <section className="menu-category" key={category.id}><h3>{category.name}</h3>{category.items.map((item: any) => <div className="menu-row" key={item.id}><div><strong>{item.name}</strong><small>{item.description || 'No description'}</small></div><b>₹{Number(item.price).toFixed(2)}</b><div><span className={item.soldOut ? 'status-chip danger' : 'status-chip'}>{item.soldOut ? 'Sold out' : 'Available'}</span></div></div>)}</section>)}</div></article>
+  const base = `/api/menu/${shopId}`
+  const client = useQueryClient()
+  const query = useQuery({ queryKey: ['menu-manager', shopId], queryFn: () => api<ManagedCategory[]>(base) })
+  const [editing, setEditing] = useState<ManagedItem | null>(null)
+  const [category, setCategory] = useState<ManagedCategory | null>(null)
+  const refresh = () => client.invalidateQueries({ predicate: ({ queryKey }) => queryKey[1] === shopId })
+  const save = useMutation({ mutationFn: ({ url, method, body }: { url: string; method: string; body: unknown }) => api(url, { method, body: JSON.stringify(body) }), onSuccess: async () => {
+    setEditing(null)
+    setCategory(null)
+    await refresh()
+  } })
+  return <article className="panel data-panel"><div className="panel-heading"><h2>Categories & items</h2></div><ErrorNotice error={save.error} />
+    <form className="form-body" key={category?.id ?? 'new-category'} onSubmit={(event) => {
+      event.preventDefault()
+      const form = new FormData(event.currentTarget)
+      save.mutate({ url: category ? `${base}/categories/${category.id}` : `${base}/categories`, method: category ? 'PATCH' : 'POST', body: { name: form.get('name') } })
+      if (!category) event.currentTarget.reset()
+    }}>
+      <label>{category ? 'Rename category' : 'New category name'}<input name="name" defaultValue={category?.name} required minLength={2} maxLength={80} /></label>
+      <div className="inline-actions"><button className="secondary-button" disabled={save.isPending}>{category ? 'Save category' : 'Add category'}</button>{category && <button type="button" className="secondary-button" onClick={() => setCategory(null)}>Cancel</button>}</div>
+    </form>
+    <LoadState loading={query.isLoading} error={query.error} empty={!query.data?.length} emptyMessage="Create a category before adding items.">
+      <form className="form-body" key={editing?.id ?? 'new-item'} onSubmit={(event) => {
+        event.preventDefault()
+        const form = new FormData(event.currentTarget)
+        const body = { name: form.get('name'), price: form.get('price'), description: form.get('description') }
+        save.mutate({ url: editing ? `${base}/items/${editing.id}` : `${base}/items`, method: editing ? 'PATCH' : 'POST', body: editing ? body : { ...body, categoryId: form.get('category') } })
+        if (!editing) event.currentTarget.reset()
+      }}>
+        {!editing && <label>Category<select name="category" required><option value="">Select category</option>{query.data?.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>}
+        <label>Item name<input name="name" defaultValue={editing?.name} required minLength={2} maxLength={120} /></label>
+        <label>Price<input name="price" defaultValue={editing?.price} inputMode="decimal" required /></label>
+        <label>Description<textarea name="description" defaultValue={editing?.description} maxLength={500} /></label>
+        <div className="inline-actions"><button className="primary-button compact" disabled={save.isPending}>{editing ? 'Save item' : 'Add item'}</button>{editing && <button type="button" className="secondary-button" onClick={() => setEditing(null)}>Cancel</button>}</div>
+      </form>
+      <div className="menu-grid">{query.data?.map((row) => <section className="menu-category" key={row.id}><h3>{row.name}</h3>
+        <button className="secondary-button" onClick={() => setCategory(row)}>Rename category</button>
+        {row.items.map((item) => <div className="menu-row" key={item.id}><div><strong>{item.name}</strong><small>{item.description}</small></div><b>₹{item.price}</b><div className="inline-actions">
+          <button className="secondary-button" onClick={() => setEditing(item)}>Edit</button>
+          <button className="secondary-button" disabled={save.isPending} onClick={() => save.mutate({ url: `${base}/items/${item.id}`, method: 'PATCH', body: { soldOut: !item.soldOut } })}>{item.soldOut ? 'Mark available' : 'Mark sold out'}</button>
+        </div></div>)}
+      </section>)}</div>
+    </LoadState>
+  </article>
 }
 
 export function TaskManager({ shopId }: { shopId: string }) {
@@ -49,8 +155,52 @@ export function OrderMonitor({ shopId }: { shopId: string }) {
 }
 
 export function ShopSettings({ shopId }: { shopId: string }) {
-  const query = useQuery({ queryKey: ['shop-settings', shopId], queryFn: () => api(`/api/shops/${shopId}/settings`) })
-  return <article className="panel data-panel"><div className="settings-grid">{['Shop name','Address','Timezone','Opening time','Closing time','Tax percentage','Currency'].map((label, index) => <label key={label}>{label}<input defaultValue={index === 0 ? query.data?.shop?.name : index === 2 ? query.data?.shop?.timezone : index === 6 ? query.data?.settings?.currency : ''} /></label>)}</div></article>
+  const client = useQueryClient()
+  const url = `/api/shops/${shopId}/settings`
+  const query = useQuery({ queryKey: ['shop-settings', shopId], queryFn: () => api(url) })
+  const save = useMutation({ mutationFn: (body: unknown) => api(url, { method: 'PATCH', body: JSON.stringify(body) }), onSuccess: () => client.invalidateQueries({ queryKey: ['shop-settings', shopId] }) })
+  const change = useMutation({ mutationFn: (open: boolean) => post(`/api/inventory/${shopId}/${open ? 'open' : 'close'}`), onSuccess: () => client.invalidateQueries({ predicate: ({ queryKey }) => queryKey[1] === shopId }) })
+  const settings = query.data?.settings
+  return <article className="panel data-panel">
+    <ErrorNotice error={save.error || change.error} />
+    <LoadState loading={query.isLoading} error={query.error} empty={!query.data?.shop} emptyMessage="Branch settings are unavailable.">
+      <form className="form-body" onSubmit={(event) => {
+        event.preventDefault()
+        const form = new FormData(event.currentTarget)
+        save.mutate({
+          name: form.get('name'), address: form.get('address') || null, timezone: form.get('timezone'),
+          upiId: String(form.get('upiId') ?? '').trim() || null,
+          upiMerchantName: String(form.get('upiMerchantName') ?? '').trim() || null,
+          paymentConfigReason: String(form.get('paymentConfigReason') ?? '').trim() || undefined,
+          openingTime: form.get('openingTime') || null, closingTime: form.get('closingTime') || null,
+          orderStartTime: form.get('orderStartTime') || null, orderEndTime: form.get('orderEndTime') || null,
+          taxPercent: form.get('taxPercent'), currency: form.get('currency'), dineInAvailable: form.has('dineInAvailable'),
+          takeawayAvailable: form.has('takeawayAvailable'), takeawayStartsBeforePayment: form.has('takeawayStartsBeforePayment'),
+        })
+      }}>
+        <label>Shop name<input name="name" required defaultValue={query.data?.shop?.name} /></label>
+        <label>Address<input name="address" defaultValue={query.data?.shop?.address ?? ''} /></label>
+        <label>Timezone<input name="timezone" required defaultValue={query.data?.shop?.timezone} /></label>
+        <div className="settings-grid">{([['openingTime', 'Opening time'], ['closingTime', 'Closing time'], ['orderStartTime', 'First order'], ['orderEndTime', 'Last order']] as const).map(([name, label]) =>
+          <label key={name}>{label}<input type="time" name={name} defaultValue={settings?.[name] ?? ''} /></label>)}</div>
+        <label>Tax rate (%)<input name="taxPercent" inputMode="decimal" required defaultValue={settings?.taxPercent ?? '0'} /></label>
+        <label>Currency<select name="currency" defaultValue={settings?.currency ?? 'INR'}>{['INR', 'USD', 'EUR', 'GBP'].map((currency) => <option key={currency}>{currency}</option>)}</select></label>
+        <fieldset>
+          <legend>Manual UPI payment</legend>
+          <p>Use the branch’s business payment address. RestaurantOS generates the QR but the cashier confirms that the payment arrived.</p>
+          <label>Business UPI ID<input name="upiId" defaultValue={settings?.upiId ?? ''} maxLength={120} autoComplete="off" placeholder="branch@bank" /></label>
+          <label>Merchant name<input name="upiMerchantName" defaultValue={settings?.upiMerchantName ?? ''} maxLength={80} /></label>
+          <label>Reason for changing payment settings<input name="paymentConfigReason" minLength={5} maxLength={500} /></label>
+        </fieldset>
+        <label><input type="checkbox" name="dineInAvailable" defaultChecked={settings?.dineInAvailable ?? true} /> Accept dine-in orders</label>
+        <label><input type="checkbox" name="takeawayAvailable" defaultChecked={settings?.takeawayAvailable ?? true} /> Accept takeaway orders</label>
+        <label><input type="checkbox" name="takeawayStartsBeforePayment" defaultChecked={settings?.takeawayStartsBeforePayment ?? false} /> Release takeaway to the kitchen before collecting payment</label>
+        <div className="inline-actions"><button className="primary-button compact" disabled={save.isPending}>Save settings</button>
+          <button type="button" className="secondary-button" disabled={change.isPending} onClick={() => change.mutate(!query.data?.shop?.isOpen)}>{query.data?.shop?.isOpen ? 'Close branch' : 'Open branch'}</button></div>
+        {save.isSuccess && <p role="status">Branch settings saved.</p>}
+      </form>
+    </LoadState>
+  </article>
 }
 
 export function KitchenPage({ shopId, page }: { shopId: string; page: string }) {
@@ -94,11 +244,22 @@ export function CashSessionPage({ shopId }: { shopId: string }) {
   return <><PageHeader title="Cashier sessions" subtitle="Opening balance, collection and closing difference" action="Open drawer" /><section className="cashier-grid"><article className="panel data-panel"><div className="settings-grid"><label>Opening balance<input defaultValue="0.00" /></label><label>Actual closing balance<input /></label><label>Closing notes<textarea /></label></div></article><article className="panel"><div className="panel-heading"><h2>Session history</h2></div><div className="directory-list">{query.data?.map((session: any) => <div className="directory-row" key={session.id}><div><strong>{session.status}</strong><small>{new Date(session.openedAt).toLocaleString()}</small></div><b>₹{Number(session.openingBalance).toFixed(2)}</b><span className="status-chip">{session.difference ? `Δ ₹${session.difference}` : 'Open'}</span></div>)}</div></article></section></>
 }
 
-export function RefundPage({}: { shopId: string }) {
+export function RefundPage() {
   return <><PageHeader title="Refund requests" subtitle="Approved refunds only affect financial records through audit history" /><article className="panel data-panel"><div className="empty-state">Refund requests appear here after cashier submission.</div></article></>
 }
 
 export function InventoryChecksPage({ shopId }: { shopId: string }) {
   const query = useQuery({ queryKey: ['inventory-checks', shopId], queryFn: () => api(`/api/inventory/${shopId}`) })
-  return <><PageHeader title="Inventory checks" subtitle="Remaining food and stock verification" action="Start verification" /><article className="panel data-panel"><div className="directory-list">{query.data?.map((item: any) => <div className="directory-row" key={item.id}><Warehouse /><div><strong>{item.name}</strong><small>Minimum {item.minimum} {item.unit}</small></div><b>{item.quantity} {item.unit}</b><span className={Number(item.quantity) < Number(item.minimum) ? 'status-chip danger' : 'status-chip'}>{Number(item.quantity) < Number(item.minimum) ? 'Verify' : 'Verified'}</span></div>)}</div></article></>
+  return <>
+    <PageHeader title="Inventory checks" subtitle="Report prepared food counts and inspect ingredient stock." />
+    <RemainingFoodPage key={shopId} shopId={shopId} canReview={false} />
+    <article className="panel data-panel"><h3>Ingredient stock</h3>
+      <LoadState loading={query.isLoading} error={query.error} empty={!query.data?.length} emptyMessage="No ingredients recorded.">
+        <div className="directory-list">{query.data?.map((item: any) => <div className="directory-row" key={item.id}>
+          <Warehouse /><div><strong>{item.name}</strong><small>Minimum {item.minimum} {item.unit}</small></div><b>{item.quantity} {item.unit}</b>
+          {Number(item.quantity) < Number(item.minimum) && <span className="status-chip danger">Low stock</span>}
+        </div>)}</div>
+      </LoadState>
+    </article>
+  </>
 }

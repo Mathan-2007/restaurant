@@ -4,27 +4,60 @@ import { app } from './app.js';
 import { env } from './config/env.js';
 import { logger } from './config/logger.js';
 import { prisma } from './config/database.js';
-import { initializeSockets } from './sockets/index.js';
+import { initializeSockets, publishShopEvent } from './sockets/index.js';
 import { generateRecurringTasks } from './jobs/recurringTasks.js';
 import { processPrintQueue } from './jobs/printWorker.js';
+import { runTrackedWorker } from './jobs/workerHealth.js';
 
 const server = http.createServer(app);
-const io = new SocketServer(server, { cors: { origin: env.CORS_ORIGIN.split(',').map((value) => value.trim()), credentials: true } });
+const origins = env.CORS_ORIGIN.split(',').map((value) => value.trim());
+const io = new SocketServer(server, {
+  cors: { origin: origins, credentials: true },
+  allowRequest: (request, done) => done(null, !request.headers.origin || origins.includes(request.headers.origin)),
+});
 initializeSockets(io);
 
-server.listen(env.PORT, () => logger.info({ port: env.PORT }, 'Restaurant management API listening'));
+server.listen(env.PORT, env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1', () => logger.info({ port: env.PORT }, 'Restaurant management API listening'));
 
-const recurringTimer = setInterval(() => { void generateRecurringTasks().catch((error) => logger.error({ error }, 'Recurring task generation failed')); }, 60 * 60 * 1000);
-const printTimer = setInterval(() => { void processPrintQueue().catch((error) => logger.error({ error }, 'Print queue processing failed')); }, 15 * 1000);
+let generatingTasks = false;
+async function runTaskSchedules() {
+  if (generatingTasks) return;
+  generatingTasks = true;
+  try { await runTrackedWorker('recurringTasks', generateRecurringTasks); }
+  catch (error) { logger.error({ error }, 'Recurring task generation failed'); }
+  finally { generatingTasks = false; }
+}
+const recurringTimer = setInterval(() => { void runTaskSchedules(); }, 60_000);
+void runTaskSchedules();
+let printing = false;
+async function runPrintQueue() {
+  if (printing) return;
+  printing = true;
+  try { await runTrackedWorker('printQueue', processPrintQueue); }
+  catch (error) { logger.error({ error }, 'Print queue processing failed'); }
+  finally { printing = false; }
+}
+const printTimer = setInterval(() => { void runPrintQueue(); }, 15 * 1000);
+let delivering = false;
 const outboxTimer = setInterval(async () => {
+  if (delivering) return;
+  delivering = true;
   try {
-    const events = await prisma.outboxEvent.findMany({ where: { processedAt: null, attempts: { lt: 10 } }, take: 50, orderBy: { createdAt: 'asc' } });
-    for (const event of events) {
-      const payload = event.payload as { shopId?: string };
-      if (payload.shopId) io.to(`shop:${payload.shopId}`).emit(event.type, payload);
-      await prisma.outboxEvent.update({ where: { id: event.id }, data: { processedAt: new Date(), attempts: { increment: 1 } } });
-    }
+    await runTrackedWorker('liveEvents', async () => {
+      const events = await prisma.outboxEvent.findMany({ where: { processedAt: null, attempts: { lt: 10 } }, take: 50, orderBy: { createdAt: 'asc' } });
+      for (const event of events) {
+        try {
+          const payload = event.payload as { shopId?: string };
+          await publishShopEvent(io, event.type, event.id, payload);
+          await prisma.outboxEvent.update({ where: { id: event.id }, data: { processedAt: new Date(), attempts: { increment: 1 } } });
+        } catch (error) {
+          const failure = await prisma.outboxEvent.updateMany({ where: { id: event.id, processedAt: null }, data: { attempts: { increment: 1 } } });
+          if (failure.count) logger.warn({ eventId: event.id, eventType: event.type, attempt: event.attempts + 1, error }, 'Live event delivery failed');
+        }
+      }
+    });
   } catch (error) { logger.error({ error }, 'Outbox delivery failed'); }
+  finally { delivering = false; }
 }, 5 * 1000);
 
 async function shutdown(signal: string) {

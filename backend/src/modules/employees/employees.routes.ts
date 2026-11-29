@@ -1,3 +1,4 @@
+import { routeParams } from '../../utils/routeParams.js';
 import { Router } from 'express';
 import argon2 from 'argon2';
 import { z } from 'zod';
@@ -5,8 +6,45 @@ import { prisma } from '../../config/database.js';
 import { requireAuth, requireRole, requireShop } from '../../middleware/auth.js';
 import { ApiError, ok } from '../../utils/api.js';
 import { randomUUID } from 'node:crypto';
+import { safeUserFields, assignedShopIds, validateUserShops, replaceUserShops } from '../../utils/user.js';
+import { publicAuditEntry } from '../../utils/audit.js';
+import { attendanceCorrectionSchema, attendanceSelection, attendanceTransaction, earliestPunch, lockScheduledShift, punchSchema, punchShift, recordAttendance, shiftRange } from './shiftAttendance.js';
 
 export const employeesRouter = Router();
+
+employeesRouter.get('/:shopId/my-shifts', requireAuth, requireShop, async (req, res, next) => {
+  try {
+    const { shopId } = routeParams(req);
+    const now = new Date();
+    const { start, end } = shiftRange(req.query, now, true);
+    const shifts = await prisma.shift.findMany({
+      where: { shopId, userId: req.auth!.userId, OR: [
+        { startsAt: { lt: end }, endsAt: { gt: start } },
+        { attendance: { is: { checkedInAt: { not: null }, checkedOutAt: null } } },
+      ] },
+      include: { attendance: attendanceSelection }, orderBy: [{ startsAt: 'asc' }, { id: 'asc' }], take: 200,
+    });
+    ok(res, shifts.map((shift) => ({ ...shift, checkInOpensAt: earliestPunch(shift.startsAt) })));
+  } catch (error) { next(error); }
+});
+
+employeesRouter.patch('/:shopId/my-shifts/:shiftId/attendance', requireAuth, requireShop, async (req, res, next) => {
+  try {
+    const { shopId, shiftId } = routeParams(req);
+    const { action } = punchSchema.parse(req.body);
+    const attendance = await prisma.$transaction(async (tx) => {
+      const shift = await lockScheduledShift(tx, shopId, shiftId, req.auth!.userId);
+      const membership = { shopId, userId: shift.userId, user: { status: 'ACTIVE' as const, archivedAt: null, role: { name: req.auth!.role } }, shop: { active: true, archivedAt: null } };
+      const stillAssigned = req.auth!.role === 'MANAGER'
+        ? await tx.managerShopAssignment.count({ where: membership })
+        : await tx.employeeShopAssignment.count({ where: membership });
+      if (!stillAssigned) throw new ApiError(403, 'You are no longer assigned to this branch', 'SHOP_FORBIDDEN');
+      return punchShift(tx, req, shift, action);
+    }, attendanceTransaction);
+    ok(res, attendance);
+  } catch (error) { next(error); }
+});
+
 employeesRouter.use(requireAuth, requireRole('MANAGER'));
 
 const employeeSchema = z.object({
@@ -20,19 +58,20 @@ const employeeSchema = z.object({
 
 employeesRouter.get('/:shopId', requireShop, async (req, res, next) => {
   try {
+    const params = routeParams(req);
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
     const role = typeof req.query.role === 'string' ? req.query.role : undefined;
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
     const page = Math.max(1, Number(req.query.page || 1));
     const take = Math.min(50, Math.max(1, Number(req.query.limit || 20)));
     const where: any = {
-      ...(search ? { OR: [{ fullName: { contains: search } }, { email: { contains: search } }] } : {}),
+      ...(search ? { AND: [{ OR: [{ fullName: { contains: search } }, { email: { contains: search } }] }] } : {}),
       ...(role ? { role: { name: role } } : {}),
       ...(status ? { status } : {}),
-      OR: [{ employeeAssignments: { some: { shopId: req.params.shopId } } }, { managerAssignments: { some: { shopId: req.params.shopId } } }],
+      OR: [{ employeeAssignments: { some: { shopId: params.shopId } } }, { managerAssignments: { some: { shopId: params.shopId } } }],
     };
     const [items, total] = await Promise.all([
-      prisma.user.findMany({ where, include: { role: true, profile: true, employeeAssignments: { include: { shop: true } }, managerAssignments: { include: { shop: true } } }, orderBy: { fullName: 'asc' }, skip: (page - 1) * take, take }),
+      prisma.user.findMany({ where, select: { ...safeUserFields, profile: true, employeeAssignments: { include: { shop: true } }, managerAssignments: { include: { shop: true } } }, orderBy: { fullName: 'asc' }, skip: (page - 1) * take, take }),
       prisma.user.count({ where }),
     ]);
     ok(res, { items, pagination: { page, limit: take, total, pages: Math.ceil(total / take) } });
@@ -41,7 +80,10 @@ employeesRouter.get('/:shopId', requireShop, async (req, res, next) => {
 
 employeesRouter.post('/:shopId', requireShop, async (req, res, next) => {
   try {
+    const params = routeParams(req);
     const input = employeeSchema.parse(req.body);
+    if (req.auth!.role !== 'ADMIN' && input.role === 'MANAGER') throw new ApiError(403, 'Only administrators can create managers', 'FORBIDDEN_ROLE');
+    await validateUserShops(prisma, input.role, input.shopIds);
     const unauthorizedShop = req.auth!.role === 'ADMIN' ? [] : await prisma.managerShopAssignment.findMany({ where: { userId: req.auth!.userId, shopId: { in: input.shopIds } }, select: { shopId: true } });
     if (req.auth!.role !== 'ADMIN' && unauthorizedShop.length !== new Set(input.shopIds).size) throw new ApiError(403, 'Cannot assign employees to an unauthorized shop', 'SHOP_FORBIDDEN');
     if (input.role !== 'MANAGER' && input.shopIds.length !== 1) throw new ApiError(400, 'Non-manager employees must belong to exactly one shop', 'INVALID_SHOP_ASSIGNMENT');
@@ -51,10 +93,10 @@ employeesRouter.post('/:shopId', requireShop, async (req, res, next) => {
     if (!role) throw new ApiError(400, 'Invalid employee role', 'INVALID_ROLE');
 
     const user = await prisma.$transaction(async (tx) => {
-      const created = await tx.user.create({ data: { fullName: input.fullName, email: input.email, phone: input.phone, passwordHash: await argon2.hash(input.password || 'Change-Me-Now-' + randomUUID().slice(0, 12), { type: argon2.argon2id }), roleId: role.id, profile: { create: {} } } });
+      const created = await tx.user.create({ data: { fullName: input.fullName, email: input.email, phone: input.phone, passwordHash: await argon2.hash(input.password || 'Change-Me-Now-' + randomUUID().slice(0, 12), { type: argon2.argon2id }), roleId: role.id, forcePasswordChange: true, profile: { create: {} } } });
       if (input.role === 'MANAGER') await tx.managerShopAssignment.createMany({ data: input.shopIds.map((shopId) => ({ userId: created.id, shopId })) });
       else await tx.employeeShopAssignment.create({ data: { userId: created.id, shopId: input.shopIds[0] } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'EMPLOYEE_CREATED', resourceType: 'user', resourceId: created.id, requestId: String(req.headers['x-request-id']), afterJson: { email: created.email, role: input.role, shopIds: input.shopIds } } });
+      await tx.auditLog.create({ data: { shopId: params.shopId, actorId: req.auth!.userId, action: 'EMPLOYEE_CREATED', resourceType: 'user', resourceId: created.id, requestId: String(req.headers['x-request-id']), afterJson: { email: created.email, role: input.role, shopIds: input.shopIds } } });
       return created;
     });
     ok(res, { id: user.id, email: user.email, fullName: user.fullName }, 201);
@@ -65,28 +107,30 @@ const updateSchema = z.object({ fullName: z.string().trim().min(2).max(100).opti
 
 employeesRouter.patch('/:shopId/:userId', requireShop, async (req, res, next) => {
   try {
+    const params = routeParams(req);
     const input = updateSchema.parse(req.body);
-    const user = await prisma.user.findUnique({ where: { id: req.params.userId }, include: { role: true, employeeAssignments: true, managerAssignments: true } });
-    if (!user) throw new ApiError(404, 'Employee not found', 'EMPLOYEE_NOT_FOUND');
-    const belongs = req.auth!.role === 'ADMIN' || user.employeeAssignments.some((a) => a.shopId === req.params.shopId) || user.managerAssignments.some((a) => a.shopId === req.params.shopId);
-    if (!belongs) throw new ApiError(403, 'Employee does not belong to this shop', 'EMPLOYEE_SHOP_FORBIDDEN');
-
     const updated = await prisma.$transaction(async (tx) => {
-      const role = input.role ? await tx.role.findUnique({ where: { name: input.role } }) : null;
-      const value = await tx.user.update({ where: { id: user.id }, data: { ...(input.fullName ? { fullName: input.fullName } : {}), ...(input.phone !== undefined ? { phone: input.phone } : {}), ...(input.status ? { status: input.status } : {}), ...(role ? { roleId: role.id } : {}) } });
-      if (input.status && input.status !== 'ACTIVE') await tx.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
-      if (input.shopIds) {
-        const authorized = req.auth!.role === 'ADMIN' ? input.shopIds.map((shopId) => ({ shopId })) : await tx.managerShopAssignment.findMany({ where: { userId: req.auth!.userId, shopId: { in: input.shopIds } }, select: { shopId: true } });
-        if (authorized.length !== new Set(input.shopIds).size) throw new ApiError(403, 'Cannot assign unauthorized shops', 'SHOP_FORBIDDEN');
-        await tx.employeeShopAssignment.deleteMany({ where: { userId: user.id } });
-        await tx.managerShopAssignment.deleteMany({ where: { userId: user.id } });
-        if ((input.role || user.role.name) === 'MANAGER') await tx.managerShopAssignment.createMany({ data: input.shopIds.map((shopId) => ({ userId: user.id, shopId })) });
-        else {
-          if (input.shopIds.length !== 1) throw new ApiError(400, 'Non-manager employees must have exactly one shop', 'INVALID_SHOP_ASSIGNMENT');
-          await tx.employeeShopAssignment.create({ data: { userId: user.id, shopId: input.shopIds[0] } });
-        }
+      await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${params.userId} FOR UPDATE`;
+      const user = await tx.user.findUnique({ where: { id: params.userId }, select: { ...safeUserFields, employeeAssignments: true, managerAssignments: true } });
+      if (!user) throw new ApiError(404, 'Employee not found', 'EMPLOYEE_NOT_FOUND');
+      const existingShops = assignedShopIds(user);
+      if (user.role.name === 'ADMIN' || !existingShops.includes(params.shopId)
+        || (req.auth!.role !== 'ADMIN' && (user.role.name === 'MANAGER' || input.role === 'MANAGER'))) {
+        throw new ApiError(403, 'Employee is outside your management scope', 'EMPLOYEE_SHOP_FORBIDDEN');
       }
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'EMPLOYEE_UPDATED', resourceType: 'user', resourceId: user.id, requestId: String(req.headers['x-request-id']), beforeJson: { role: user.role.name, status: user.status, fullName: user.fullName }, afterJson: input } });
+      const role = input.role ?? user.role.name;
+      const roleChanged = role !== user.role.name;
+      if (input.shopIds || roleChanged) {
+        const shopIds = input.shopIds ?? existingShops;
+        await validateUserShops(tx, role, shopIds);
+        if (req.auth!.role !== 'ADMIN' && await tx.managerShopAssignment.count({ where: { userId: req.auth!.userId, shopId: { in: shopIds }, shop: { active: true, archivedAt: null } } }) !== shopIds.length) {
+          throw new ApiError(403, 'Cannot assign unauthorized shops', 'SHOP_FORBIDDEN');
+        }
+        await replaceUserShops(tx, user.id, role, shopIds);
+      }
+      const value = await tx.user.update({ where: { id: user.id }, data: { fullName: input.fullName, phone: input.phone, status: input.status, role: roleChanged ? { connect: { name: role } } : undefined }, select: safeUserFields });
+      if (input.status !== undefined || input.shopIds || roleChanged) await tx.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
+      await tx.auditLog.create({ data: { shopId: params.shopId, actorId: req.auth!.userId, action: 'EMPLOYEE_UPDATED', resourceType: 'user', resourceId: user.id, requestId: String(req.headers['x-request-id']), beforeJson: { role: user.role.name, status: user.status, fullName: user.fullName }, afterJson: input } });
       return value;
     });
     ok(res, updated);
@@ -95,15 +139,19 @@ employeesRouter.patch('/:shopId/:userId', requireShop, async (req, res, next) =>
 
 employeesRouter.post('/:shopId/:userId/reset-password', requireShop, async (req, res, next) => {
   try {
+    const params = routeParams(req);
     const input = z.object({ password: z.string().min(12).max(128) }).parse(req.body);
-    const user = await prisma.user.findUnique({ where: { id: req.params.userId }, include: { employeeAssignments: true, managerAssignments: true } });
-    if (!user) throw new ApiError(404, 'Employee not found', 'EMPLOYEE_NOT_FOUND');
-    const belongs = user.employeeAssignments.some((a) => a.shopId === req.params.shopId) || user.managerAssignments.some((a) => a.shopId === req.params.shopId);
-    if (!belongs) throw new ApiError(403, 'Employee does not belong to this shop', 'EMPLOYEE_SHOP_FORBIDDEN');
+    const passwordHash = await argon2.hash(input.password, { type: argon2.argon2id });
     await prisma.$transaction(async (tx) => {
-      await tx.user.update({ where: { id: user.id }, data: { passwordHash: await argon2.hash(input.password, { type: argon2.argon2id }) } });
+      await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${params.userId} FOR UPDATE`;
+      const user = await tx.user.findUnique({ where: { id: params.userId }, select: { ...safeUserFields, employeeAssignments: true, managerAssignments: true } });
+      if (!user) throw new ApiError(404, 'Employee not found', 'EMPLOYEE_NOT_FOUND');
+      if (!assignedShopIds(user).includes(params.shopId) || user.role.name === 'ADMIN' || (user.role.name === 'MANAGER' && req.auth!.role !== 'ADMIN')) {
+        throw new ApiError(403, 'Employee is outside your management scope', 'EMPLOYEE_SHOP_FORBIDDEN');
+      }
+      await tx.user.update({ where: { id: user.id }, data: { passwordHash, forcePasswordChange: true } });
       await tx.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'EMPLOYEE_PASSWORD_RESET', resourceType: 'user', resourceId: user.id, requestId: String(req.headers['x-request-id']) } });
+      await tx.auditLog.create({ data: { shopId: params.shopId, actorId: req.auth!.userId, action: 'EMPLOYEE_PASSWORD_RESET', resourceType: 'user', resourceId: user.id, requestId: String(req.headers['x-request-id']) } });
     });
     ok(res, { reset: true });
   } catch (error) { next(error); }
@@ -111,12 +159,13 @@ employeesRouter.post('/:shopId/:userId/reset-password', requireShop, async (req,
 
 employeesRouter.get('/:shopId/:userId/activity', requireShop, async (req, res, next) => {
   try {
+    const params = routeParams(req);
     const [audit, tasks, shifts] = await Promise.all([
-      prisma.auditLog.findMany({ where: { actorId: req.params.userId, shopId: req.params.shopId }, orderBy: { createdAt: 'desc' }, take: 100 }),
-      prisma.taskAssignmentMember.findMany({ where: { userId: req.params.userId, assignment: { shopId: req.params.shopId } }, include: { assignment: true }, orderBy: { id: 'desc' }, take: 100 }),
-      prisma.shift.findMany({ where: { userId: req.params.userId, shopId: req.params.shopId }, orderBy: { startsAt: 'desc' }, take: 100 }),
+      prisma.auditLog.findMany({ where: { actorId: params.userId, shopId: params.shopId }, orderBy: { createdAt: 'desc' }, take: 100 }),
+      prisma.taskAssignmentMember.findMany({ where: { userId: params.userId, assignment: { shopId: params.shopId } }, include: { assignment: true }, orderBy: { id: 'desc' }, take: 100 }),
+      prisma.shift.findMany({ where: { userId: params.userId, shopId: params.shopId }, orderBy: { startsAt: 'desc' }, take: 100 }),
     ]);
-    ok(res, { audit, tasks, shifts });
+    ok(res, { audit: audit.map(publicAuditEntry), tasks, shifts });
   } catch (error) { next(error); }
 });
 
@@ -124,21 +173,41 @@ const shiftSchema = z.object({ userId: z.string().min(1), name: z.string().trim(
 
 employeesRouter.get('/:shopId/shifts', requireShop, async (req, res, next) => {
   try {
-    const start = typeof req.query.start === 'string' ? new Date(req.query.start) : new Date(new Date().setHours(0, 0, 0, 0));
-    const end = typeof req.query.end === 'string' ? new Date(req.query.end) : new Date(start.getTime() + 7 * 24 * 60 * 60 * 1000);
-    ok(res, await prisma.shift.findMany({ where: { shopId: req.params.shopId, startsAt: { gte: start, lt: end } }, include: { user: { select: { id: true, fullName: true, role: true } } }, orderBy: { startsAt: 'asc' } }));
+    const { shopId } = routeParams(req);
+    const { start, end } = shiftRange(req.query, new Date(), false);
+    ok(res, await prisma.shift.findMany({ where: { shopId, startsAt: { lt: end }, endsAt: { gt: start } }, include: { attendance: attendanceSelection, user: { select: { id: true, fullName: true, role: { select: { name: true } } } } }, orderBy: [{ startsAt: 'asc' }, { id: 'asc' }] }));
+  } catch (error) { next(error); }
+});
+
+employeesRouter.patch('/:shopId/shifts/:shiftId/attendance', requireShop, async (req, res, next) => {
+  try {
+    const { shopId, shiftId } = routeParams(req);
+    const { reason, ...punches } = attendanceCorrectionSchema.parse(req.body);
+    const attendance = await prisma.$transaction(async (tx) => {
+      const shift = await lockScheduledShift(tx, shopId, shiftId);
+      if (shift.startsAt > new Date() && !shift.attendance) throw new ApiError(409, 'This shift has not started', 'SHIFT_NOT_STARTED');
+      return recordAttendance(tx, req, shift, punches, 'SHIFT_ATTENDANCE_CORRECTED', reason);
+    }, attendanceTransaction);
+    ok(res, attendance);
   } catch (error) { next(error); }
 });
 
 employeesRouter.post('/:shopId/shifts', requireShop, async (req, res, next) => {
   try {
+    const params = routeParams(req);
     const input = shiftSchema.parse(req.body);
-    const assignment = await prisma.employeeShopAssignment.findUnique({ where: { userId_shopId: { userId: input.userId, shopId: req.params.shopId } } });
-    const managerAssignment = await prisma.managerShopAssignment.findUnique({ where: { userId_shopId: { userId: input.userId, shopId: req.params.shopId } } });
-    if (!assignment && !managerAssignment) throw new ApiError(403, 'Employee is not assigned to this shop', 'EMPLOYEE_SHOP_FORBIDDEN');
     const shift = await prisma.$transaction(async (tx) => {
-      const value = await tx.shift.create({ data: { shopId: req.params.shopId, userId: input.userId, name: input.name, startsAt: input.startsAt, endsAt: input.endsAt } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'SHIFT_CREATED', resourceType: 'shift', resourceId: value.id, requestId: String(req.headers['x-request-id']), afterJson: input } });
+      await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${input.userId} FOR UPDATE`;
+      const employee = await tx.user.findFirst({ where: { id: input.userId, status: 'ACTIVE', archivedAt: null, OR: [
+        { employeeAssignments: { some: { shopId: params.shopId } } }, { managerAssignments: { some: { shopId: params.shopId } } },
+      ] }, select: { id: true } });
+      if (!employee) throw new ApiError(403, 'Worker is not active and assigned to this branch', 'EMPLOYEE_SHOP_FORBIDDEN');
+      if (await tx.shift.count({ where: { userId: input.userId, startsAt: { lt: input.endsAt }, endsAt: { gt: input.startsAt } } })) {
+        throw new ApiError(409, 'This worker already has an overlapping shift', 'SHIFT_OVERLAP');
+      }
+      const value = await tx.shift.create({ data: { shopId: params.shopId, userId: input.userId, name: input.name, startsAt: input.startsAt, endsAt: input.endsAt } });
+      await tx.auditLog.create({ data: { shopId: params.shopId, actorId: req.auth!.userId, module: 'USERS', action: 'SHIFT_CREATED', resourceType: 'shift', resourceId: value.id, requestId: String(req.headers['x-request-id']), afterJson: input } });
+      await tx.outboxEvent.create({ data: { type: 'attendance.updated', payload: { shopId: params.shopId } } });
       return value;
     });
     ok(res, shift, 201);
@@ -147,12 +216,14 @@ employeesRouter.post('/:shopId/shifts', requireShop, async (req, res, next) => {
 
 employeesRouter.delete('/:shopId/shifts/:shiftId', requireShop, async (req, res, next) => {
   try {
-    const shift = await prisma.shift.findFirst({ where: { id: req.params.shiftId, shopId: req.params.shopId } });
-    if (!shift) throw new ApiError(404, 'Shift not found', 'SHIFT_NOT_FOUND');
+    const { shopId, shiftId } = routeParams(req);
     await prisma.$transaction(async (tx) => {
+      const shift = await lockScheduledShift(tx, shopId, shiftId);
+      if (shift.attendance || shift.startsAt <= new Date()) throw new ApiError(409, 'A started shift or its attendance history cannot be removed', 'SHIFT_HISTORY_PROTECTED');
       await tx.shift.delete({ where: { id: shift.id } });
-      await tx.auditLog.create({ data: { shopId: req.params.shopId, actorId: req.auth!.userId, action: 'SHIFT_DELETED', resourceType: 'shift', resourceId: shift.id, requestId: String(req.headers['x-request-id']), beforeJson: shift } });
-    });
+      await tx.auditLog.create({ data: { shopId, actorId: req.auth!.userId, module: 'USERS', action: 'SHIFT_DELETED', resourceType: 'shift', resourceId: shift.id, requestId: String(req.headers['x-request-id']), beforeJson: shift } });
+      await tx.outboxEvent.create({ data: { type: 'attendance.updated', payload: { shopId } } });
+    }, attendanceTransaction);
     ok(res, { deleted: true });
   } catch (error) { next(error); }
 });

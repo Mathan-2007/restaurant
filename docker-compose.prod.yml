@@ -1,0 +1,49 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: restaurant_management
+      MYSQL_USER: restaurant
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set the MySQL application password}
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    volumes:
+      - restaurant_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?Set the internal MySQL URL}
+      SESSION_SECRET: ${SESSION_SECRET:?Set a random session secret}
+      CSRF_SECRET: ${CSRF_SECRET:?Set a distinct random CSRF secret}
+      CORS_ORIGIN: ${CORS_ORIGIN:?Set the public HTTPS origin}
+      COOKIE_SECURE: "true"
+      PRINT_BRIDGE_URL: ${PRINT_BRIDGE_URL:-}
+      PRINT_BRIDGE_TOKEN: ${PRINT_BRIDGE_TOKEN:-}
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - private_uploads:/app/uploads/private
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/readyz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:80"
+volumes:
+  restaurant_data:
+  private_uploads:

@@ -16,9 +16,9 @@ export default defineConfig({
         theme_color: '#ea580c',
         background_color: '#fffaf7',
         display: 'standalone',
-        icons: [{ src: '/vite.svg', sizes: '192x192', type: 'image/svg+xml' }],
+        icons: [{ src: '/favicon.svg', sizes: 'any', type: 'image/svg+xml' }],
       },
-      workbox: { navigateFallbackDenylist: [/^\/api\//] },
+      workbox: { navigateFallbackDenylist: [/^\/(?:api|socket\.io)\//, /^\/(?:health|livez|readyz)$/] },
     }),
   ],
 })

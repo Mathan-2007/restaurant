@@ -1,30 +1,77 @@
 import type { Server, Socket } from 'socket.io';
-import { prisma } from '../config/database.js';
+import type { RoleName } from '@prisma/client';
+import { allowsBranchPermission, canAccessShop } from '../middleware/auth.js';
+import { findActiveSession, sessionKey } from '../utils/session.js';
 
-async function authenticatedSocket(socket: Socket) {
-  const cookie = socket.handshake.headers.cookie || '';
-  const sid = cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('sid='))?.slice(4);
-  if (!sid) return null;
-  return prisma.session.findFirst({ where: { id: sid, revokedAt: null, expiresAt: { gt: new Date() } }, include: { user: { include: { role: true, employeeAssignments: true, managerAssignments: true } } } });
+async function authorize(socket: Socket, shopId?: string) {
+  const session = await findActiveSession(socket.data.sessionId);
+  if (!session || session.user.forcePasswordChange) {
+    socket.emit('auth:revoked');
+    socket.disconnect(true);
+    return null;
+  }
+  if (shopId && !await canAccessShop(session.userId, session.user.role.name, shopId)) {
+    await socket.leave(`shop:${shopId}`);
+    if (socket.data.shopId === shopId) socket.data.shopId = undefined;
+    socket.emit('shop:revoked', { shopId });
+    return null;
+  }
+  return session;
 }
 
 export function initializeSockets(io: Server) {
   io.use(async (socket, next) => {
-    try { const session = await authenticatedSocket(socket); if (!session || session.user.status !== 'ACTIVE') return next(new Error('Unauthorized')); (socket.data as any).user = session.user; next(); }
-    catch { next(new Error('Unauthorized')); }
+    try {
+      const cookie = socket.handshake.headers.cookie ?? '';
+      const token = cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('sid='))?.slice(4);
+      const key = sessionKey(token);
+      const session = key && await findActiveSession(key);
+      if (!session || session.user.forcePasswordChange) return next(new Error('Unauthorized'));
+      socket.data.sessionId = key;
+      next();
+    } catch { next(new Error('Unauthorized')); }
   });
 
   io.on('connection', (socket) => {
-    socket.on('shop.subscribe', async (payload: { shopId?: string }, acknowledge?: (result: { ok: boolean }) => void) => {
-      const shopId = payload?.shopId;
-      const user = socket.data.user;
-      if (!shopId) { acknowledge?.({ ok: false }); return; }
-      const role = user.role.name;
-      const authorized = role === 'ADMIN' || (role === 'MANAGER' ? user.managerAssignments.some((a: { shopId: string }) => a.shopId === shopId) : user.employeeAssignments.some((a: { shopId: string }) => a.shopId === shopId));
-      if (!authorized) { acknowledge?.({ ok: false }); return; }
-      await socket.join(`shop:${shopId}`);
-      await socket.join(`role:${role}:shop:${shopId}`);
-      acknowledge?.({ ok: true });
+    const check = setInterval(() => { void authorize(socket, socket.data.shopId).catch(() => socket.disconnect(true)); }, 15000);
+    check.unref();
+    socket.on('disconnect', () => clearInterval(check));
+    socket.on('shop.subscribe', async (payload: unknown, reply: unknown) => {
+      const acknowledge = typeof reply === 'function' ? reply : () => {};
+      try {
+        const shopId = (payload as { shopId?: unknown } | null)?.shopId;
+        if (typeof shopId !== 'string' || !shopId || shopId.length > 191 || !await authorize(socket, shopId)) return acknowledge({ ok: false });
+        if (socket.data.shopId) await socket.leave(`shop:${socket.data.shopId}`);
+        await socket.join(`shop:${shopId}`);
+        socket.data.shopId = shopId;
+        acknowledge({ ok: true });
+      } catch { acknowledge({ ok: false }); }
     });
   });
+}
+
+const eventModules: Record<string, string> = {
+  order: 'ORDERS', payment: 'PAYMENTS', kitchen: 'KITCHEN', inventory: 'INVENTORY', task: 'TASKS',
+  notification: 'NOTIFICATIONS', shop: 'SHOPS', table: 'SHOPS', menu: 'MENU',
+};
+
+export async function publishShopEvent(io: Server, name: string, eventId: string, payload: { shopId?: string; userId?: string }) {
+  const { shopId, userId } = payload;
+  if (!shopId) return;
+  const module = eventModules[name.split('.')[0]];
+  const decisions = new Map<RoleName, Promise<boolean>>();
+  const clients = io.of('/').adapter.rooms.get(`shop:${shopId}`) ?? [];
+  await Promise.all([...clients].map(async (id) => {
+    const socket = io.of('/').sockets.get(id);
+    if (!socket) return;
+    const session = await authorize(socket, shopId);
+    if (!session || (userId && session.userId !== userId)) return;
+    if (name.startsWith('payment.') && !['ADMIN', 'MANAGER', 'CASHIER', 'WAITER'].includes(session.user.role.name)) return;
+    const role = session.user.role.name;
+    if (module) {
+      if (!decisions.has(role)) decisions.set(role, allowsBranchPermission(role, { module, action: 'VIEW' }));
+      if (!(await decisions.get(role))) return;
+    }
+    socket.emit(name, { shopId, eventId });
+  }));
 }

@@ -83,6 +83,13 @@ enum PrintStatus {
   PRINTED
   FAILED
   CANCELLED
+  SIMULATED
+}
+
+enum PreparationStatus {
+  PENDING
+  PREPARING
+  READY
 }
 
 enum RecurrenceType {
@@ -134,6 +141,8 @@ model User {
   shopId                   String?
   shop                     Shop?                    @relation(fields: [shopId], references: [id])
   sequenceNumber           Int                      @default(0)
+  googleSubject             String?                  @unique
+  googleEmailVerified       Boolean                  @default(false)
 
   @@index([roleId, status])
 }
@@ -176,6 +185,8 @@ model ShopSettings {
   closingTime                 String?
   orderStartTime              String?
   orderEndTime                String?
+  upiId                       String? @db.VarChar(120)
+  upiMerchantName             String? @db.VarChar(80)
   currency                    String  @default("INR")
   timezone                    String  @default("Asia/Kolkata")
   taxPercent                  Decimal @default(0) @db.Decimal(5, 2)
@@ -219,7 +230,7 @@ model TaskTemplate {
   id                 String                  @id @default(cuid())
   shopId             String
   title              String
-  description        String?
+  description        String?                 @db.VarChar(1000)
   recurrence         RecurrenceType          @default(NONE)
   photoRequired      Boolean                 @default(false)
   requiredPhotoCount Int                     @default(0)
@@ -234,7 +245,7 @@ model TaskTemplateChecklist {
   id         String       @id @default(cuid())
   templateId String
   template   TaskTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
-  label      String
+  label      String       @db.VarChar(200)
   isRequired Boolean      @default(true)
   sortOrder  Int          @default(0)
 }
@@ -247,6 +258,7 @@ model TaskSchedule {
   startsAt         DateTime
   endsAt           DateTime
   recurrenceRule   String?
+  memberIds        Json?
   active           Boolean      @default(true)
   lastGeneratedAt  DateTime?
   nextOccurrenceAt DateTime?
@@ -259,7 +271,7 @@ model TaskAssignment {
   shopId             String
   shop               Shop                   @relation(fields: [shopId], references: [id])
   title              String
-  description        String?
+  description        String?                @db.VarChar(1000)
   status             TaskStatus             @default(SCHEDULED)
   completionMode     TaskAssignmentMode     @default(INDIVIDUAL)
   scheduledStart     DateTime
@@ -295,7 +307,7 @@ model TaskChecklist {
   id           String                  @id @default(cuid())
   assignmentId String
   assignment   TaskAssignment          @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
-  label        String
+  label        String                  @db.VarChar(200)
   isRequired   Boolean                 @default(true)
   sortOrder    Int                     @default(0)
   responses    TaskChecklistResponse[]
@@ -429,6 +441,7 @@ model Order {
   version        Int                  @default(1)
   subtotal       Decimal              @db.Decimal(12, 2)
   tax            Decimal              @db.Decimal(12, 2)
+  taxRateSnapshot Decimal?            @db.Decimal(9, 6)
   total          Decimal              @db.Decimal(12, 2)
   items          OrderItem[]
   revisions      OrderRevision[]
@@ -436,10 +449,14 @@ model Order {
   payments       Payment[]
   kitchenTickets KitchenTicket[]
   statusHistory  OrderStatusHistory[]
+  confirmedTotal Decimal?            @db.Decimal(12, 2)
+  recognizedAt  DateTime?
+  costSnapshots  SaleCostSnapshot[]
   createdAt      DateTime             @default(now())
   updatedAt      DateTime             @updatedAt
 
   @@index([shopId, status, createdAt])
+  @@index([shopId, recognizedAt])
 }
 
 model OrderItem {
@@ -452,7 +469,8 @@ model OrderItem {
   quantity     Int
   unitPrice    Decimal  @db.Decimal(12, 2)
   lineTotal    Decimal  @db.Decimal(12, 2)
-  instructions String?
+  instructions String?  @db.VarChar(300)
+  preparationStatus PreparationStatus @default(PENDING)
 }
 
 model OrderRevision {
@@ -499,6 +517,10 @@ model KitchenTicketItem {
   ticket     KitchenTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
   name       String
   quantity   Int
+  orderItemId String?
+  instructions String?   @db.VarChar(300)
+  previousQuantity Int?
+  previousInstructions String? @db.VarChar(300)
   changeType String        @default("UNCHANGED")
   status     String        @default("PENDING")
 }
@@ -530,6 +552,7 @@ model PrintJob {
   lastAttemptAt DateTime?
   claimedAt     DateTime?
   deliveredAt   DateTime?
+  bridgeAcknowledgedAt DateTime?
   createdAt     DateTime      @default(now())
   updatedAt     DateTime      @updatedAt
 
@@ -546,6 +569,7 @@ model Invoice {
   tax           Decimal  @db.Decimal(12, 2)
   discount      Decimal  @db.Decimal(12, 2)
   total         Decimal  @db.Decimal(12, 2)
+  payments      Payment[]
   createdAt     DateTime @default(now())
 
   @@index([shopId, createdAt])
@@ -566,15 +590,22 @@ model Payment {
   shopId         String
   orderId        String
   order          Order         @relation(fields: [orderId], references: [id])
+  invoiceId      String?
+  invoice        Invoice?      @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  references     PaymentReference[]
   amount         Decimal       @db.Decimal(12, 2)
   status         PaymentStatus @default(PENDING)
   methodCode     String
   reference      String?
   idempotencyKey String        @unique
   confirmedById  String?
+  verification   String        @default("LEGACY_UNKNOWN")
+  requestHash    String?       @db.Char(64)
+  changeAmount   Decimal?      @db.Decimal(12, 2)
   createdAt      DateTime      @default(now())
 
   @@index([shopId, status, createdAt])
+  @@index([orderId, status])
 }
 
 model Refund {
@@ -584,8 +615,15 @@ model Refund {
   amount       Decimal  @db.Decimal(12, 2)
   reason       String
   approvedById String?
+  payoutMethod String?
+  payoutReference String?
+  reviewedAt   DateTime?
+  idempotencyKey String?  @unique
   status       String   @default("PENDING")
   createdAt    DateTime @default(now())
+
+  @@index([paymentId, status])
+  @@index([shopId, status, reviewedAt])
 }
 
 model InventoryCategory {
@@ -602,6 +640,7 @@ model InventoryItem {
   name         String
   unit         String
   quantity     Decimal                @db.Decimal(12, 3)
+  stockValue   Decimal?               @db.Decimal(18, 2)
   minimum      Decimal                @db.Decimal(12, 3)
   transactions InventoryTransaction[]
 
@@ -616,8 +655,16 @@ model InventoryTransaction {
   type         String
   quantity     Decimal       @db.Decimal(12, 3)
   balanceAfter Decimal       @db.Decimal(12, 3)
+  unitCost     Decimal?      @db.Decimal(24, 9)
+  movementCost Decimal?      @db.Decimal(18, 2)
+  valueAfter   Decimal?      @db.Decimal(18, 2)
+  sourceType   String?       @db.VarChar(40)
+  sourceId     String?
   note         String?
   createdAt    DateTime      @default(now())
+
+  @@index([itemId, createdAt])
+  @@unique([itemId, sourceType, sourceId])
 }
 
 model FoodPreparationRecord {
@@ -641,6 +688,14 @@ model RemainingFoodRecord {
   discrepancy  Decimal  @db.Decimal(12, 3)
   recordedById String
   createdAt    DateTime @default(now())
+  reviewStatus String?  @db.VarChar(16)
+  reviewedById String?
+  reviewedAt   DateTime?
+  reviewReason String?  @db.VarChar(500)
+  carryForward Decimal? @db.Decimal(12, 3)
+  dispose      Decimal? @db.Decimal(12, 3)
+
+  @@index([shopId, createdAt])
 }
 
 model Notification {
@@ -655,8 +710,19 @@ model Notification {
   read      Boolean   @default(false)
   readAt    DateTime?
   createdAt DateTime  @default(now())
+  receipts  NotificationReceipt[]
 
   @@index([shopId, userId, read, createdAt])
+}
+
+model NotificationReceipt {
+  notificationId String
+  notification   Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  userId         String
+  readAt         DateTime     @default(now())
+
+  @@id([notificationId, userId])
+  @@index([userId, notificationId])
 }
 
 model AuditLog {
@@ -733,10 +799,20 @@ model Shift {
   startsAt  DateTime
   endsAt    DateTime
   createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  updatedAt DateTime @default(now())
+  attendance ShiftAttendance?
 
   @@index([shopId, startsAt])
   @@index([userId, startsAt])
+}
+
+model ShiftAttendance {
+  shiftId      String    @id
+  shift        Shift     @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  checkedInAt  DateTime?
+  checkedOutAt DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @default(now())
 }
 
 model TableArea {
@@ -746,7 +822,7 @@ model TableArea {
   sortOrder Int      @default(0)
   active    Boolean  @default(true)
   createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  updatedAt DateTime @default(now())
 
   shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
 }
@@ -773,7 +849,7 @@ model TableReservation {
   notes        String?
   createdById  String
   createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  updatedAt    DateTime @default(now())
 
   @@index([shopId, reservedAt, status])
 }
@@ -838,6 +914,7 @@ model Permission {
   module    String
   action    String
   allowed   Boolean  @default(false)
+  enforced  Boolean  @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @default(now())
 
@@ -880,6 +957,7 @@ model Purchase {
   approvedById    String?
   notes           String?
   items           PurchaseItem[]
+  settlements     SupplierSettlement[]
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 
@@ -1004,4 +1082,85 @@ model NumberSequence {
   updatedAt DateTime @updatedAt
 
   @@unique([scope, prefix, year])
+}
+
+model AccountingJournal {
+  id          String           @id @default(cuid())
+  shopId      String?
+  date        DateTime
+  currency    String           @db.VarChar(3)
+  kind        String           @db.VarChar(40)
+  sourceId    String
+  actorId     String
+  lines       AccountingLine[]
+
+  @@unique([kind, sourceId])
+  @@index([shopId, date])
+  @@index([date, kind])
+}
+
+model AccountingLine {
+  id        String            @id @default(cuid())
+  journalId String
+  journal   AccountingJournal @relation(fields: [journalId], references: [id], onDelete: Restrict)
+  account   String            @db.VarChar(40)
+  debit     Decimal           @db.Decimal(18, 2)
+  credit    Decimal           @db.Decimal(18, 2)
+
+  @@index([journalId])
+}
+
+model SaleCostSnapshot {
+  id              String              @id @default(cuid())
+  orderId         String
+  order           Order               @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderItemId     String              @unique
+  menuItemId      String
+  name            String
+  quantity        Int
+  sales           Decimal             @db.Decimal(18, 2)
+  ingredientsCost Decimal?            @db.Decimal(18, 2)
+  recipeVersion   Int?
+  components      Json
+  missingReason   String?
+  correction      SaleCostCorrection?
+
+  @@index([orderId])
+}
+
+model SaleCostCorrection {
+  id           String           @id @default(cuid())
+  snapshotId   String           @unique
+  snapshot     SaleCostSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Restrict)
+  adjustment   Decimal          @db.Decimal(18, 2)
+  reason       String           @db.VarChar(500)
+  evidence     String           @db.VarChar(500)
+  actorId      String
+  createdAt    DateTime         @default(now())
+}
+
+model SupplierSettlement {
+  id            String   @id @default(cuid())
+  purchaseId    String
+  purchase      Purchase @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
+  amount        Decimal  @db.Decimal(12, 2)
+  method        String   @db.VarChar(20)
+  reference     String?  @db.VarChar(191)
+  actorId       String
+  recordedAt    DateTime @default(now())
+  requestKey    String   @unique
+
+  @@index([purchaseId, recordedAt])
+}
+
+
+model PaymentReference {
+  id         String  @id @default(cuid())
+  scope      String  @db.VarChar(210)
+  normalized String  @db.VarChar(191)
+  paymentId  String
+  payment    Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@unique([scope, normalized])
+  @@index([paymentId])
 }

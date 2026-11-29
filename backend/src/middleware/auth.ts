@@ -2,20 +2,25 @@ import type { RequestHandler } from 'express';
 import type { RoleName } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import { ApiError } from '../utils/api.js';
+import { findActiveSession } from '../utils/session.js';
+import { sessionTokenFromRequest } from '../utils/session.js';
 
-export const requireAuth: RequestHandler = async (req, _res, next) => {
-  try {
-    const sessionId = req.cookies?.sid;
-    if (!sessionId) throw new ApiError(401, 'Authentication required', 'AUTH_REQUIRED');
-    const session = await prisma.session.findFirst({
-      where: { id: sessionId, revokedAt: null, expiresAt: { gt: new Date() } },
-      include: { user: { include: { role: true } } },
-    });
-    if (!session || session.user.status !== 'ACTIVE') throw new ApiError(401, 'Session is invalid or expired', 'SESSION_INVALID');
-    req.auth = { userId: session.userId, role: session.user.role.name, sessionId: session.id };
-    next();
-  } catch (error) { next(error); }
-};
+function authorizeSession(allowPasswordChange: boolean): RequestHandler {
+  return async (req, _res, next) => {
+    try {
+      const id = sessionTokenFromRequest(req);
+      if (!id) throw new ApiError(401, 'Authentication required', 'AUTH_REQUIRED');
+      const session = await findActiveSession(id);
+      if (!session) throw new ApiError(401, 'Session is invalid or expired', 'SESSION_INVALID');
+      if (session.user.forcePasswordChange && !allowPasswordChange) throw new ApiError(403, 'Change your password to continue', 'PASSWORD_CHANGE_REQUIRED');
+      req.auth = { userId: session.userId, role: session.user.role.name, sessionId: session.id };
+      next();
+    } catch (error) { next(error); }
+  };
+}
+
+export const requireAuth = authorizeSession(false);
+export const requireAccountSession = authorizeSession(true);
 
 export function requireRole(...roles: RoleName[]): RequestHandler {
   return (req, _res, next) => {
@@ -25,30 +30,52 @@ export function requireRole(...roles: RoleName[]): RequestHandler {
   };
 }
 
-export function requirePermission(module: string, action: 'VIEW' | 'CREATE' | 'UPDATE' | 'DELETE' | 'ARCHIVE' | 'RESTORE' | 'APPROVE' | 'REJECT' | 'EXPORT' | 'IMPORT' | 'MANAGE' | 'OVERRIDE'): RequestHandler {
-  return async (req, _res, next) => {
-    try {
-      if (!req.auth) throw new ApiError(401, 'Authentication required', 'AUTH_REQUIRED');
-      if (req.auth.role === 'ADMIN') return next();
-      const permission = await prisma.permission.findUnique({ where: { roleName_module_action: { roleName: req.auth.role, module: module.toUpperCase(), action } } });
-      if (!permission?.allowed) throw new ApiError(403, 'Permission denied', 'PERMISSION_DENIED');
-      next();
-    } catch (error) { next(error); }
-  };
+export const permissionModules = ['ORDERS', 'TASKS', 'MENU', 'INVENTORY', 'PAYMENTS', 'KITCHEN', 'USERS', 'REPORTS', 'SHOPS', 'OPERATIONS', 'NOTIFICATIONS'] as const;
+export const permissionActions = ['VIEW', 'CREATE', 'UPDATE', 'DELETE', 'APPROVE', 'EXPORT'] as const;
+
+function branchPermission(baseUrl: string, route: string, method: string) {
+  const segment = baseUrl.split('/').filter(Boolean).at(-1)?.toUpperCase();
+  let module = segment === 'EMPLOYEES' ? 'USERS' : segment;
+  if (segment === 'OPERATIONS') {
+    if (/cashier-sessions|refunds|invoices|payments/.test(route)) module = 'PAYMENTS';
+    else if (route.includes('/reports/')) module = 'REPORTS';
+    else if (route.includes('/tasks/')) module = 'TASKS';
+    else if (/preparation|remaining-food/.test(route)) module = 'INVENTORY';
+  }
+  if (!permissionModules.some((value) => value === module)) return null;
+  const action = /csv|pdf/.test(route) ? 'EXPORT'
+    : ['GET', 'HEAD'].includes(method) ? 'VIEW'
+      : method === 'DELETE' ? 'DELETE'
+        : /approve|reject|remaining-food.*\/review/.test(route) ? 'APPROVE'
+          : method === 'POST' && !/status|complete|cleaned|cancel|read|reset-password|close|transfer|availability|adjust/.test(route) ? 'CREATE'
+            : 'UPDATE';
+  return { module: module!, action };
+}
+
+export async function allowsBranchPermission(roleName: RoleName, scope: { module: string; action: string }) {
+  if (roleName === 'ADMIN') return true;
+  const rule = await prisma.permission.findUnique({
+    where: { roleName_module_action: { roleName, ...scope } },
+    select: { allowed: true, enforced: true },
+  });
+  return !rule?.enforced || rule.allowed;
 }
 
 export async function canAccessShop(userId: string, role: RoleName, shopId: string) {
   if (role === 'ADMIN') return true;
-  if (role === 'MANAGER') return !!await prisma.managerShopAssignment.findUnique({ where: { userId_shopId: { userId, shopId } } });
-  return !!await prisma.employeeShopAssignment.findUnique({ where: { userId_shopId: { userId, shopId } } });
+  const where = { userId, shopId, shop: { active: true, archivedAt: null } };
+  if (role === 'MANAGER') return !!await prisma.managerShopAssignment.findFirst({ where, select: { userId: true } });
+  return !!await prisma.employeeShopAssignment.findFirst({ where, select: { userId: true } });
 }
 
 export const requireShop: RequestHandler = async (req, _res, next) => {
   try {
     if (!req.auth) throw new ApiError(401, 'Authentication required', 'AUTH_REQUIRED');
-    const shopId = String(req.params.shopId || req.body?.shopId || req.query.shopId || '');
-    if (!shopId) throw new ApiError(400, 'shopId is required', 'SHOP_REQUIRED');
+    const shopId = req.params.shopId;
+    if (typeof shopId !== 'string' || !shopId) throw new ApiError(400, 'shopId is required', 'SHOP_REQUIRED');
     if (!await canAccessShop(req.auth.userId, req.auth.role, shopId)) throw new ApiError(403, 'You cannot access this shop', 'SHOP_FORBIDDEN');
+    const scope = branchPermission(req.baseUrl, String(req.route?.path ?? ''), req.method);
+    if (scope && !await allowsBranchPermission(req.auth.role, scope)) throw new ApiError(403, 'Permission denied', 'PERMISSION_DENIED');
     next();
   } catch (error) { next(error); }
 };

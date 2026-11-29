@@ -5,8 +5,17 @@ import { PrismaClient, RoleName, EmployeeStatus, OrderType, OrderStatus, TableSt
 const prisma = new PrismaClient();
 
 async function main() {
+  const target = new URL(process.env.DATABASE_URL ?? '');
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(target.hostname) || !/^\/[a-z0-9_]+_demo$/i.test(target.pathname)) {
+    throw new Error('Demo seed requires an isolated local database whose name ends in _demo');
+  }
   if (process.env.NODE_ENV === 'production') throw new Error('Seed script cannot run in production');
   if (process.env.SEED_RESET_CONFIRM !== 'YES_RESET_DEVELOPMENT_DATA') throw new Error('Destructive seed reset requires SEED_RESET_CONFIRM=YES_RESET_DEVELOPMENT_DATA');
+  await prisma.accountingLine.deleteMany();
+  await prisma.accountingJournal.deleteMany();
+  await prisma.saleCostCorrection.deleteMany();
+  await prisma.saleCostSnapshot.deleteMany();
+  await prisma.supplierSettlement.deleteMany();
   await prisma.outboxEvent.deleteMany();
   await prisma.auditLog.deleteMany();
   await prisma.financialLedgerEntry.deleteMany();
@@ -15,6 +24,13 @@ async function main() {
   await prisma.purchaseItem.deleteMany();
   await prisma.purchase.deleteMany();
   await prisma.supplier.deleteMany();
+  await prisma.refund.deleteMany();
+  await prisma.splitPayment.deleteMany();
+  await prisma.paymentReference.deleteMany();
+  await prisma.payment.deleteMany();
+  await prisma.invoice.deleteMany();
+  await prisma.printJob.deleteMany();
+  await prisma.kitchenTicket.deleteMany();
   await prisma.orderItem.deleteMany();
   await prisma.order.deleteMany();
   await prisma.restaurantTable.deleteMany();
@@ -113,7 +129,7 @@ async function main() {
       const supplier = await prisma.supplier.upsert({ where: { code: `SUP-${String(shopIndex + 1).padStart(2, '0')}` }, update: {}, create: { code: `SUP-${String(shopIndex + 1).padStart(2, '0')}`, name: `Branch ${shopIndex + 1} Fresh Supply`, phone: `987654${String(shopIndex).padStart(4, '0')}`, address: 'Development supplier address' } });
       const purchaseTotal = 45000 + month * 650 + shopIndex * 1200;
       await prisma.purchase.create({ data: { purchaseNumber: `PUR-${shop.code}-${String(month + 1).padStart(2, '0')}`, shopId: shop.id, supplierId: supplier.id, purchaseDate: date, subtotal: purchaseTotal.toFixed(2), discount: '500.00', tax: (purchaseTotal * 0.05).toFixed(2), transportCost: '600.00', total: (purchaseTotal - 500 + purchaseTotal * 0.05 + 600).toFixed(2), status: 'APPROVED', paymentStatus: month % 4 === 0 ? 'UNPAID' : 'PAID', purchasedById: managers[shopIndex % managers.length].id, approvedById: managers[shopIndex % managers.length].id, items: { create: [{ name: 'Vegetables and ingredients', quantity: '100.000', unit: 'KG', unitPrice: '450.00', lineTotal: '45000.00' }] } } });
-      for (const [category, amount] of [['Rent', 65000], ['Electricity', 12000 + month * 120], ['Water', 2500], ['Gas', 6000], ['Maintenance', 3500 + month * 80], ['Transportation', 4500]]) {
+      for (const [category, amount] of [['Rent', 65000], ['Electricity', 12000 + month * 120], ['Water', 2500], ['Gas', 6000], ['Maintenance', 3500 + month * 80], ['Transportation', 4500]] as const) {
         await prisma.expense.create({ data: { expenseNumber: `EXP-${shop.code}-${month}-${category.replace(' ', '')}`, shopId: shop.id, category, amount: amount.toFixed(2), expenseDate: date, status: 'APPROVED', paymentStatus: 'PAID', recurring: ['Rent', 'Electricity', 'Water', 'Gas'].includes(category), createdById: managers[shopIndex % managers.length].id, approvedById: managers[shopIndex % managers.length].id } });
       }
       await prisma.payroll.upsert({ where: { shopId_userId_periodStart_periodEnd: { shopId: shop.id, userId: managers[shopIndex % managers.length].id, periodStart: date, periodEnd: date } }, update: {}, create: { shopId: shop.id, userId: managers[shopIndex % managers.length].id, periodStart: date, periodEnd: date, baseSalary: '55000.00', overtime: '3000.00', allowance: '2000.00', bonus: month % 3 === 0 ? '5000.00' : '0.00', deduction: '1500.00', netPay: month % 3 === 0 ? '63500.00' : '58500.00', status: 'PAID', paidAt: date } });

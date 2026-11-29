@@ -1,36 +1,134 @@
 import { env } from '../config/env.js';
 import { prisma } from '../config/database.js';
 
-export async function processPrintQueue() {
+const maximumAttempts = 5;
+const claimLeaseMs = 60_000;
+const acknowledgmentLimit = 2_048;
+
+type PrintDelivery = { jobId: string; printerId: string; payload: string; paperWidth: number };
+type BridgeConfig = { production: boolean; operatorUrl?: string; printerUrl?: string | null; token?: string };
+
+class PrintDeliveryError extends Error {}
+
+function bridgeEndpoint(config: BridgeConfig) {
+  const value = config.production ? config.operatorUrl : config.printerUrl || config.operatorUrl;
+  if (!value) throw new PrintDeliveryError('Printer bridge is not configured');
+  let url: URL;
+  try { url = new URL(value); }
+  catch { throw new PrintDeliveryError('Printer bridge URL is invalid'); }
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new PrintDeliveryError('Printer bridge URL is invalid');
+  }
+  if (config.production && (url.protocol !== 'https:' || !config.token || !/^[A-Za-z0-9._~+\/-]{32,512}={0,2}$/.test(config.token))) {
+    throw new PrintDeliveryError('Production printing requires HTTPS and a configured bridge token');
+  }
+  url.pathname = `${url.pathname.replace(/\/$/, '')}/print`;
+  return url;
+}
+
+async function readAcknowledgment(response: Response): Promise<Record<string, unknown>> {
+  if (!response.ok || response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json' || !response.body) {
+    void response.body?.cancel().catch(() => undefined);
+    throw new PrintDeliveryError('Printer bridge rejected delivery');
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let length = 0;
+  let body = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > acknowledgmentLimit) throw new PrintDeliveryError('Printer acknowledgment is too large');
+      body += decoder.decode(value, { stream: true });
+    }
+    const acknowledgment: unknown = JSON.parse(body + decoder.decode());
+    if (!acknowledgment || typeof acknowledgment !== 'object' || Array.isArray(acknowledgment)) {
+      throw new PrintDeliveryError('Printer acknowledgment is invalid');
+    }
+    return acknowledgment as Record<string, unknown>;
+  } catch (error) {
+    void reader.cancel().catch(() => undefined);
+    if (error instanceof PrintDeliveryError) throw error;
+    throw new PrintDeliveryError('Printer acknowledgment is invalid');
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function deliverPrintJob(job: PrintDelivery, config: BridgeConfig) {
+  const url = bridgeEndpoint(config);
+  const headers = new Headers({ 'Content-Type': 'application/json', Accept: 'application/json' });
+  if (config.production) headers.set('Authorization', `Bearer ${config.token}`);
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'POST', headers, body: JSON.stringify(job), redirect: 'error', signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    throw new PrintDeliveryError('Printer bridge connection failed');
+  }
+  const result = await readAcknowledgment(response);
+  if (result.jobId !== job.jobId) throw new PrintDeliveryError('Printer acknowledgment did not match the job');
+  if (result.delivered === true && (result.simulated === undefined || result.simulated === false)) return 'PRINTED';
+  if (!config.production && result.simulated === true && result.delivered === false) return 'SIMULATED';
+  throw new PrintDeliveryError('Printer did not confirm delivery');
+}
+
+async function drainPrintQueue() {
+  const expiredAt = new Date(Date.now() - claimLeaseMs);
+  const availableClaim = [{ claimedAt: null }, { claimedAt: { lte: expiredAt } }];
+  await prisma.printJob.updateMany({
+    where: { status: 'PENDING', attempts: { gte: maximumAttempts }, OR: availableClaim },
+    data: { status: 'FAILED', claimedAt: null, lastError: 'Print attempt expired without a delivery acknowledgment' },
+  });
   const jobs = await prisma.printJob.findMany({
-    where: { status: 'PENDING', attempts: { lt: 5 }, OR: [{ claimedAt: null }, { claimedAt: { lt: new Date(Date.now() - 60_000) } }] },
-    include: { printer: true }, take: 25, orderBy: { createdAt: 'asc' },
+    where: { status: 'PENDING', attempts: { lt: maximumAttempts }, OR: availableClaim },
+    include: { printer: true, ticket: { select: { shopId: true } } }, take: 25, orderBy: { createdAt: 'asc' },
   });
   let processed = 0;
   for (const job of jobs) {
-    const claimed = await prisma.printJob.updateMany({ where: { id: job.id, status: 'PENDING', OR: [{ claimedAt: null }, { claimedAt: { lt: new Date(Date.now() - 60_000) } }] }, data: { claimedAt: new Date(), attempts: { increment: 1 }, lastAttemptAt: new Date() } });
+    const claimedAt = new Date();
+    const attempts = job.attempts + 1;
+    const claimed = await prisma.printJob.updateMany({
+      where: { id: job.id, attempts: job.attempts, status: 'PENDING', OR: availableClaim },
+      data: { claimedAt, attempts, lastAttemptAt: claimedAt },
+    });
     if (claimed.count !== 1) continue;
 
+    const claim = { id: job.id, claimedAt, attempts, status: 'PENDING' as const };
     try {
-      const bridgeUrl = job.printer.bridgeUrl || env.PRINT_BRIDGE_URL;
-      let confirmed = false;
-      if (env.NODE_ENV === 'development' && !bridgeUrl) {
-        confirmed = true;
-      } else if (bridgeUrl) {
-        const response = await fetch(`${bridgeUrl.replace(/\/$/, '')}/print`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ printerId: job.printerId, payload: job.payload, paperWidth: job.printer.paperWidth }) , signal: AbortSignal.timeout(10_000) });
-        const result = await response.json().catch(() => ({}));
-        confirmed = response.ok && result.delivered === true;
-        if (!confirmed) throw new Error(typeof result.error === 'string' ? result.error : `Print bridge rejected delivery (${response.status})`);
-      } else {
-        throw new Error('Production print bridge is not configured');
+      if (!job.printer.active || job.printer.shopId !== job.shopId || job.ticket.shopId !== job.shopId) {
+        throw new PrintDeliveryError('The job does not have an active printer and ticket in its branch');
       }
-
-      if (confirmed) await prisma.printJob.update({ where: { id: job.id }, data: { status: 'PRINTED', claimedAt: null, deliveredAt: new Date(), lastError: null } });
-      processed++;
+      const status = await deliverPrintJob({ jobId: job.id, printerId: job.printerId, payload: job.payload, paperWidth: job.printer.paperWidth }, {
+        production: env.NODE_ENV === 'production', operatorUrl: env.PRINT_BRIDGE_URL, printerUrl: job.printer.bridgeUrl, token: env.PRINT_BRIDGE_TOKEN,
+      });
+      const acknowledgedAt = status === 'PRINTED' ? new Date() : null;
+      const result = await prisma.printJob.updateMany({
+        where: claim, data: { status, claimedAt: null, bridgeAcknowledgedAt: acknowledgedAt, deliveredAt: acknowledgedAt, lastError: null },
+      });
+      processed += result.count;
     } catch (error) {
-      const nextAttempts = job.attempts + 1;
-      await prisma.printJob.update({ where: { id: job.id }, data: { status: nextAttempts >= 5 ? 'FAILED' : 'PENDING', claimedAt: null, lastError: error instanceof Error ? error.message : 'Printer delivery failed' } });
+      await prisma.printJob.updateMany({
+        where: claim,
+        data: {
+          status: attempts >= maximumAttempts ? 'FAILED' : 'PENDING', claimedAt: null,
+          lastError: error instanceof PrintDeliveryError ? error.message : 'Printer delivery failed',
+        },
+      });
     }
   }
   return processed;
+}
+
+let processing = false;
+
+export async function processPrintQueue() {
+  if (processing) return 0;
+  processing = true;
+  try { return await drainPrintQueue(); }
+  finally { processing = false; }
 }
