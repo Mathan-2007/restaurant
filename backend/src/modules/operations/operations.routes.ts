@@ -127,6 +127,7 @@ const evidenceUpload = multer({
 function openEvidenceTask(shopId: string, taskId: string, userId: string): Prisma.TaskAssignmentWhereInput {
   return {
     id: taskId, shopId, scheduledStart: { lte: new Date() },
+    OR: [{ photoAllowed: true }, { photoRequired: true }],
     members: { some: { userId, status: { not: 'COMPLETED' } } },
     status: { notIn: ['COMPLETED', 'CANCELLED', 'AWAITING_APPROVAL', 'REJECTED'] },
   };

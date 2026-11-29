@@ -52,9 +52,9 @@ export async function generateRecurringTasks(now = new Date()) {
           const key = `${id}:${start.toISOString()}`;
           if (!await tx.taskAssignment.findUnique({ where: { occurrenceKey: key }, select: { id: true } })) {
             await tx.taskAssignment.create({ data: {
-              shopId: schedule.shopId, title: schedule.template.title, description: schedule.template.description,
+              shopId: schedule.shopId, title: schedule.template.title, description: schedule.template.description, operationalType: schedule.template.operationalType,
               scheduledStart: start, scheduledEnd: new Date(start.getTime() + duration), occurrenceKey: key,
-              photoRequired: schedule.template.photoRequired, requiredPhotoCount: Math.max(schedule.template.photoRequired ? 1 : 0, schedule.template.requiredPhotoCount),
+              photoAllowed: schedule.template.photoAllowed || schedule.template.photoRequired, photoRequired: schedule.template.photoRequired, requiredPhotoCount: Math.max(schedule.template.photoRequired ? 1 : 0, schedule.template.requiredPhotoCount),
               approvalRequired: schedule.template.approvalRequired,
               completionMode: members.length > 1 ? 'COLLABORATIVE' : 'INDIVIDUAL',
               members: { create: members },

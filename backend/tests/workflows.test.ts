@@ -150,7 +150,7 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     const members = await Promise.all(['WAITER', 'CASHIER'].map(async (role) => (await accounts.get(role)!.agent.get('/api/auth/me')).body.data.id));
     const task = await post('MANAGER', `/api/tasks/${shopId}`, {
       title: 'Prepare the dining room', scheduledStart: new Date().toISOString(),
-      scheduledEnd: new Date(Date.now() + 3600000).toISOString(), completionMode: 'COLLABORATIVE',
+      scheduledEnd: new Date(Date.now() + 4 * 60_000).toISOString(), completionMode: 'COLLABORATIVE',
       memberIds: members, checklist: [{ label: 'Clean surfaces', isRequired: true }],
     });
     expect(task.status, JSON.stringify(task.body)).toBe(201);
@@ -165,7 +165,7 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
   it('creates independent copies by role and records a manager review for only the submitted copy', async () => {
     const base = `/api/tasks/${shopId}`;
     const start = new Date(Date.now() - 1000).toISOString();
-    const end = new Date(Date.now() + 3600000).toISOString();
+    const end = new Date(Date.now() + 4 * 60_000).toISOString();
     const title = 'Independent closing checks';
     const created = await post('MANAGER', base, { title, scheduledStart: start, scheduledEnd: end, completionMode: 'INDIVIDUAL_COPIES', memberRoles: ['WAITER', 'CASHIER'], approvalRequired: true });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
@@ -329,8 +329,8 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     const { agent, csrf } = accounts.get('WAITER')!;
     const member = (await agent.get('/api/auth/me')).body.data.id;
     const task = await post('MANAGER', `/api/tasks/${shopId}`, {
-      title: 'Photograph clean table', scheduledStart: new Date().toISOString(),
-      scheduledEnd: new Date(Date.now() + 3600000).toISOString(),
+      title: 'Photograph clean table', scheduledStart: new Date(Date.now() - 60000).toISOString(),
+      scheduledEnd: new Date(Date.now() + 4 * 60000).toISOString(),
       photoRequired: true, requiredPhotoCount: 1, memberIds: [member],
     });
     expect(task.status, JSON.stringify(task.body)).toBe(201);
@@ -644,6 +644,70 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     expect(await prisma.inventoryTransaction.count({ where: { item: { shopId } } })).toBe(stockCount);
   });
 
+  it('locks checklist completion until five minutes before the scheduled end', async () => {
+    const member = (await accounts.get('WAITER')!.agent.get('/api/auth/me')).body.data.id;
+    const base = `/api/tasks/${shopId}`;
+    const tooEarly = await post('MANAGER', base, {
+      title: 'Five minute server window', scheduledStart: new Date(Date.now() - 60000).toISOString(),
+      scheduledEnd: new Date(Date.now() + 10 * 60000).toISOString(), completionMode: 'INDIVIDUAL',
+      memberIds: [member], checklist: [{ label: 'Confirm the check', isRequired: true }],
+    });
+    expect(tooEarly.status, JSON.stringify(tooEarly.body)).toBe(201);
+    const checklist = await prisma.taskChecklist.findFirstOrThrow({ where: { assignmentId: tooEarly.body.data.id } });
+    const blocked = await post('WAITER', `${base}/${tooEarly.body.data.id}/complete`, { checklistIds: [checklist.id] });
+    expect(blocked.status, JSON.stringify(blocked.body)).toBe(409);
+    expect(blocked.body.error.code).toBe('TASK_COMPLETION_TOO_EARLY');
+
+    const unlocked = await post('MANAGER', base, {
+      title: 'Unlocked checklist window', scheduledStart: new Date(Date.now() - 60000).toISOString(),
+      scheduledEnd: new Date(Date.now() + 4 * 60000).toISOString(), completionMode: 'INDIVIDUAL',
+      memberIds: [member], checklist: [{ label: 'Finish the check', isRequired: true }],
+    });
+    expect(unlocked.status, JSON.stringify(unlocked.body)).toBe(201);
+    const unlockedChecklist = await prisma.taskChecklist.findFirstOrThrow({ where: { assignmentId: unlocked.body.data.id } });
+    const completed = await post('WAITER', `${base}/${unlocked.body.data.id}/complete`, { checklistIds: [unlockedChecklist.id] });
+    expect(completed.status, JSON.stringify(completed.body)).toBe(200);
+  });
+
+  it('enforces the completion window for written tasks and rejects tasks past deadline', async () => {
+    const member = (await accounts.get('WAITER')!.agent.get('/api/auth/me')).body.data.id;
+    const base = `/api/tasks/${shopId}`;
+    const written = await post('MANAGER', base, {
+      title: 'Written instruction completion window', scheduledStart: new Date(Date.now() - 60000).toISOString(),
+      scheduledEnd: new Date(Date.now() + 10 * 60000).toISOString(), memberIds: [member],
+    });
+    expect(written.status, JSON.stringify(written.body)).toBe(201);
+    const blocked = await post('WAITER', `${base}/${written.body.data.id}/complete`);
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.error.code).toBe('TASK_COMPLETION_TOO_EARLY');
+
+    const expired = await post('MANAGER', base, {
+      title: 'Missed written instruction', scheduledStart: new Date(Date.now() - 10 * 60000).toISOString(),
+      scheduledEnd: new Date(Date.now() - 60000).toISOString(), memberIds: [member],
+    });
+    expect(expired.status, JSON.stringify(expired.body)).toBe(201);
+    const late = await post('WAITER', `${base}/${expired.body.data.id}/complete`);
+    expect(late.status).toBe(409);
+    expect(late.body.error.code).toBe('TASK_DEADLINE_PASSED');
+  });
+
+  it('persists manager task type and accepts optional photo evidence', async () => {
+    const { agent, csrf } = accounts.get('WAITER')!;
+    const member = (await agent.get('/api/auth/me')).body.data.id;
+    const created = await post('MANAGER', `/api/tasks/${shopId}`, {
+      title: 'Optional evidence setup', operationalType: 'PHOTO_EVIDENCE', photoAllowed: true,
+      scheduledStart: new Date(Date.now() - 60000).toISOString(), scheduledEnd: new Date(Date.now() + 4 * 60000).toISOString(),
+      memberIds: [member],
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.data).toMatchObject({ operationalType: 'PHOTO_EVIDENCE', photoAllowed: true, photoRequired: false });
+    const taskId = created.body.data.id;
+    const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/nb8AAAAASUVORK5CYII=', 'base64');
+    const uploaded = await agent.post(`/api/operations/${shopId}/tasks/${taskId}/photo`).set('X-CSRF-Token', csrf).attach('photos', picture, { filename: 'optional.png', contentType: 'image/png' });
+    expect(uploaded.status, JSON.stringify(uploaded.body)).toBe(201);
+    expect(await prisma.taskPhotoEvidence.count({ where: { assignmentId: taskId, userId: member } })).toBe(1);
+  });
+
   it('checks live branch membership, permissions and session revocation on the existing socket', async () => {
     const http = createServer(app).listen(0, '127.0.0.1');
     await once(http, 'listening');
@@ -699,5 +763,6 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
       await server.close();
     }
   });
+
 
 });

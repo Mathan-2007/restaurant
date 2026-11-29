@@ -1,0 +1,3 @@
+ALTER TABLE `Order`
+  ADD COLUMN `customerName` VARCHAR(100) NULL,
+  ADD COLUMN `customerPhone` VARCHAR(20) NULL;

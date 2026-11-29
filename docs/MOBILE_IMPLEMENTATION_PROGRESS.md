@@ -22,6 +22,29 @@ Last updated: 29 November 2026
 | iOS | BLOCKED | Kali has no macOS/Xcode build environment |
 | Google production credentials | BLOCKED | Google Cloud OAuth credentials and SHA-1 values are external |
 
+## 29 November 2026 native implementation batch
+
+- VERIFIED: Connected Android device, USB `adb reverse tcp:4000 tcp:4000`, Metro development client, backend health and native app startup.
+- VERIFIED: Native development login restored a real Waiter session and displayed the role-specific Orders screen on the physical Android device.
+- IMPLEMENTED: Manager native task creation form loads live branch assignees and posts dynamic task assignments with employee targets, checklist items, photo requirements and backend approval requirements.
+- IMPLEMENTED: Shared dashboard renders all active tasks, real checklist state, required-photo evidence capture/upload and slide completion through the existing task APIs.
+- IMPLEMENTED: Native bearer logout revokes the server session and clears secure storage; secure native bearer authentication is usable by Socket.IO.
+- IMPLEMENTED: Authenticated Socket.IO client foundation subscribes to live shop events and deduplicates event IDs before refreshing queries.
+- VERIFIED: Mobile strict TypeScript, backend TypeScript build and Android Gradle debug APK build succeed.
+- REMAINING: Native waiters/cashiers/kitchen/Admin workflows need full mutation panels, physical role journeys and recording; Google Sign-In credentials and push credentials remain external blockers.
+
+## 29 November 2026 continuation batch
+
+- IMPLEMENTED: Native Waiter table selection, live menu search, quantities, special instructions, dine-in/cart submission, serving and billing request controls.
+- IMPLEMENTED: Native Kitchen ticket display, item-ready actions, ticket preparation states, revision differences and live print/status views.
+- IMPLEMENTED: Native Cashier takeaway cart, invoice controls, manual cash/UPI/card confirmation, partial amount entry, split capability foundation and cash drawer open/close mutations.
+- IMPLEMENTED: Manager task approval/rejection controls, recurring daily template scheduling and live menu category/item creation.
+- IMPLEMENTED: Separate Admin tabs load live dashboard, branch, employee and system-health APIs.
+- VERIFIED: Disposable MySQL test database on port 13318 ran all 44 applicable backend tests successfully; no tests were skipped.
+- VERIFIED: Mobile strict TypeScript and backend strict TypeScript build pass.
+- VERIFIED: Updated Android debug APK built and clean-installed on the connected device.
+- REMAINING: Full native role journeys on real UI, distinct audible kitchen alerts, Google credentials, push credentials, printer acknowledgement and release signing.
+
 ## Immediate next batch
 1. Create a test AVD/system image or use a connected Android device.
 2. Apply the Google schema migration only to a disposable database and test login denial/provisioning.
@@ -30,3 +53,42 @@ Last updated: 29 November 2026
 
 - 29 November 2026: Backend `ENOSPC` watcher exhaustion was diagnosed and resolved with a non-watch `npm run dev` default. `dev:watch` remains available after raising inotify limits. Health endpoint verified database-ready on port 4000.
 - 29 November 2026: Physical Android `Failed to fetch` was resolved by changing the mobile development API default to `127.0.0.1:4000`, enabling `adb reverse tcp:4000 tcp:4000`, installing the native APK, backing up the regular database and applying all six pending migrations. `/health` is healthy and a clean invalid mobile-login request returns the expected `401 INVALID_CREDENTIALS` instead of a network or Prisma schema failure.
+
+## 29 November 2026 single-dashboard implementation batch
+
+- IMPLEMENTED: Waiter, Cashier and Kitchen Staff now enter the shared operational dashboard directly, with no permanent bottom navigation.
+- IMPLEMENTED: Dashboard header is compact and shows employee, selected branch, role, and date.
+- IMPLEMENTED: Existing dynamic horizontal FlatList schedule cards are interactive; staff can select among tasks, inspect locked future task instructions, and review completed work in read-only mode.
+- IMPLEMENTED: Branch refresh clears old branch tasks/dashboard/settings before fetching the selected branch.
+- Changed files: `mobile/src/navigation/AppNavigator.tsx`, `mobile/src/screens/DashboardScreen.tsx`, authoritative spec copy, and mobile requirement/progress documents.
+- Verification: pending TypeScript/build checks for this batch.
+- Remaining: task-type-specific current work renderers, completed evidence detail, server-backed live checklist contributions, and manager schedule creation UX remain in progress/not started; the existing backend only supports checklist response persistence on completion.
+- Exact next implementation task: adapt OrderTakingInterface to flexible customer identity and map active task `operationalType` to native order/kitchen/preparation/stock work areas after confirming backend fields and endpoints.
+
+- VERIFIED: Final batch mobile `npm run typecheck`, backend `npm run build`, disposable MySQL integration suite (`46 passed, 0 skipped`), and `mobile npm run build:debug` all passed.
+- VERIFIED: Updated debug APK installed to the attached Android device (`com.restaurantos.mobile`). A dashboard screenshot was not captured: the device displayed a black/locked development launcher surface, so no screenshot is recorded as evidence.
+
+## 29 November 2026 cashier dashboard reference implementation
+
+- IMPLEMENTED: Cashier opens a dedicated native dashboard with branch schedule, active task checklist, five-minute completion gate, optional/required camera evidence, live order queue and order detail sheet.
+- IMPLEMENTED: Cashier takeaway order entry captures customer name and phone and uses live menu availability; server persists contact fields on the order.
+- IMPLEMENTED: Order detail shows line items, paid amount and current balance; cashier can record partial or full cash, UPI or card payments only after confirming independent verification.
+- ADDED: Nullable `Order.customerName` and `Order.customerPhone` columns via migration `20261129200000_order_customer_contact`.
+- VERIFIED: Mobile strict TypeScript, Prisma schema validation, backend TypeScript build and whitespace checks passed. Android debug APK built and installed successfully on the connected device; local database reports all migrations applied.
+- LIMIT: Backend cashier authorization only permits takeaway order creation; dine-in remains a waiter flow. Kitchen workflow owns fulfillment status, so cashier marks payment and does not manually mark food handed over.
+
+## 29 November 2026 chef dashboard reference implementation
+
+- IMPLEMENTED: Kitchen staff now opens a dedicated dashboard with live assigned task schedule, checklist/photo evidence completion, current and next task details, and live kitchen tickets.
+- IMPLEMENTED: Ticket details support edited revision differences, acknowledgement/acceptance, start preparation and per-item ready updates through kitchen APIs. Ready tickets remain visible at the end of the active queue.
+- IMPLEMENTED: Preparation quantities and remaining-food counts are recorded against live menu items; remaining-food submissions enter manager review.
+- VERIFIED: Mobile strict TypeScript, whitespace check and Android debug APK build passed; latest APK installed on the connected device.
+- LIMIT: Device is authenticated as a manager, so the chef role UI journey has not been exercised interactively. Native sound alerts are not part of this screen yet.
+
+## 29 November 2026 admin dashboard reference implementation
+
+- IMPLEMENTED: Replaced generic admin placeholder tabs with live Overview, Branches, Employees, Finance and More pages.
+- IMPLEMENTED: Branch create/edit/archive/restore, employee create/edit/branch assignment, and session revocation use existing admin routes and their server-side audit records.
+- IMPLEMENTED: Finance uses dashboard/accounting summaries with branch and period filters. More exposes system health, business record search, audit activity, permission changes and system settings.
+- VERIFIED: Mobile strict TypeScript and whitespace checks passed. Android debug APK build is pending.
+- LIMIT: Finance/explorer records are currently read-only in the mobile client; write actions for purchases, expenses, payroll, refunds and backup operations remain in web/admin APIs.

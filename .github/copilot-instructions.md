@@ -206,6 +206,20 @@ For every implementation prompt:
 
 Never replace working functionality with placeholders or mock implementations. Never disable security controls to make a feature work. Do not implement future phases prematurely.
 
+## Native Mobile Development Priority
+
+- The primary product is the React Native/Expo Android application in `mobile/`; do not spend development time improving the legacy website.
+- Keep exactly five roles: ADMIN, MANAGER, CASHIER, WAITER, and KITCHEN_STAFF.
+- Production authentication is Google Sign-In only. The mobile password login route is development-only and must remain unavailable in production.
+- Use secure native storage for bearer and CSRF session credentials. Never store secrets or authoritative role/branch permissions in AsyncStorage or localStorage.
+- Reuse existing `/api` contracts. Enforce branch and object authorization in the backend for every mutation.
+- Use native Expo modules for camera, secure storage, haptics, notifications and Socket.IO; do not create a WebView wrapper.
+- Every visible action must execute a real mutation or load real data. Do not add placeholders or fabricated statistics.
+- Use left-to-right native slide confirmation for critical task, order, billing and payment actions, with an accessible alternative confirmation.
+- Live events must use authenticated Socket.IO subscriptions, event deduplication, reconnection invalidation and server-side session/branch rechecks.
+- Update `docs/MOBILE_FEATURE_MATRIX.md` and `docs/MOBILE_IMPLEMENTATION_PROGRESS.md` after meaningful implementation batches.
+- External blockers: Google OAuth credentials/SHA fingerprints, push credentials, release keystore, HTTPS production origin and physical printer acknowledgement.
+
 ## Final Instruction
 
 Whenever a future prompt mentions PostgreSQL, replace it with an equivalent MySQL-compatible implementation. Use React.js, Node.js, Express.js, and MySQL throughout the project.
@@ -220,3 +234,7 @@ Prioritize development in this order:
 6. Scalability
 
 Do not begin the complete application until explicitly instructed by Prompt 01 or a subsequent implementation prompt. Implement each phase individually.
+
+## Current authoritative mobile workflow
+
+The mobile workflow document [`docs/RESTAURANTOS_NATIVE_MOBILE_WORKFLOW_SPEC.md`](../docs/RESTAURANTOS_NATIVE_MOBILE_WORKFLOW_SPEC.md) supersedes conflicting mobile workflow/navigation/table/task-timing requirements above. Preserve the five roles and all working backend/security behavior; Admin and Manager still require their business-management surfaces. Waiter, Cashier and Kitchen Staff enter a single shared operational dashboard without bottom tabs. Their schedule is one horizontally scrolling row, customer orders use flexible references without mandatory fixed tables, and task/order/payment authorization remains backend enforced. Track implementation and verification in the mobile feature matrix and progress log.

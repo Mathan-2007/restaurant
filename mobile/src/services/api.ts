@@ -50,3 +50,33 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}, mut
     clearTimeout(timeout);
   }
 }
+
+export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
+  const session = await getSession();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  try {
+    const response = await fetch(`${API_URL}${path}`, {
+      method: 'POST',
+      body: form,
+      headers: {
+        Accept: 'application/json',
+        ...(session?.accessToken ? { Authorization: `Bearer ${session.accessToken}` } : {}),
+        ...(session?.csrfToken ? { 'X-CSRF-Token': session.csrfToken } : {}),
+      },
+      signal: controller.signal,
+    });
+    const body = (await response.json()) as ApiResponse<T>;
+    if (!response.ok || !body.success) {
+      throw new Error(body.success ? 'Upload failed' : body.error.message);
+    }
+    return body.data;
+  } catch (cause) {
+    if (cause instanceof Error && (cause.name === 'AbortError' || /fetch|network/i.test(cause.message))) {
+      throw new Error(`Cannot reach backend at ${API_URL}. Use ADB reverse port 4000 and keep the backend running.`);
+    }
+    throw cause;
+  } finally {
+    clearTimeout(timeout);
+  }
+}

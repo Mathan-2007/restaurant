@@ -23,7 +23,11 @@ export function initializeSockets(io: Server) {
   io.use(async (socket, next) => {
     try {
       const cookie = socket.handshake.headers.cookie ?? '';
-      const token = cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('sid='))?.slice(4);
+      const bearer = socket.handshake.auth?.token;
+      const authorization = socket.handshake.headers.authorization;
+      const bearerHeader = typeof authorization === 'string' && authorization.startsWith('Bearer ') ? authorization.slice(7) : undefined;
+      const rawToken = typeof bearer === 'string' ? bearer : bearerHeader;
+      const token = rawToken ?? cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('sid='))?.slice(4);
       const key = sessionKey(token);
       const session = key && await findActiveSession(key);
       if (!session || session.user.forcePasswordChange) return next(new Error('Unauthorized'));

@@ -63,3 +63,6 @@ Close stale `tsx watch` processes if needed:
 ```sh
 pkill -f 'tsx watch src/server.ts' || true
 ```
+
+## Revised frontline entry
+Waiter, Cashier and Kitchen Staff open directly into the shared operational dashboard. No role-specific bottom navigation is needed; manager and admin management areas keep their authorized navigation. The authoritative interaction and status rules are in `RESTAURANTOS_NATIVE_MOBILE_WORKFLOW_SPEC.md`.

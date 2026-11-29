@@ -14,7 +14,7 @@ export const ordersRouter = Router();
 ordersRouter.use(requireAuth);
 
 const lineSchema = z.object({ id: z.string().min(1).max(191).optional(), menuItemId: z.string().min(1).max(191), quantity: z.number().int().min(1).max(99), instructions: z.string().trim().max(300).optional() });
-const createSchema = z.object({ type: z.enum(['DINE_IN', 'TAKEAWAY']), tableId: z.string().min(1).max(191).optional(), tableSessionId: z.string().min(1).max(191).optional(), items: z.array(lineSchema.omit({ id: true })).min(1).max(100) }).superRefine((input, ctx) => {
+const createSchema = z.object({ type: z.enum(['DINE_IN', 'TAKEAWAY']), tableId: z.string().min(1).max(191).optional(), tableSessionId: z.string().min(1).max(191).optional(), customerName: z.string().trim().min(2).max(100).optional(), customerPhone: z.string().trim().min(7).max(20).optional(), items: z.array(lineSchema.omit({ id: true })).min(1).max(100) }).superRefine((input, ctx) => {
   const count = Number(Boolean(input.tableId)) + Number(Boolean(input.tableSessionId));
   if (count !== Number(input.type === 'DINE_IN')) {
     ctx.addIssue({ code: 'custom', path: ['tableId'], message: 'Select one table or active table session for a dine-in order' });
@@ -149,7 +149,7 @@ ordersRouter.post('/:shopId', requireRole('WAITER', 'CASHIER'), requireShop, asy
         const taxRateSnapshot = settings?.taxPercent ?? new Prisma.Decimal(0);
         const tableSessionId = input.type === 'DINE_IN' ? await openOrderTableSession(tx, shopId, input.tableId, input.tableSessionId) : null;
         const created = await tx.order.create({
-          data: { shopId, orderNumber: `ORD-${randomUUID().toUpperCase()}`, type: input.type, status, tableSessionId, createdById: actor.userId, taxRateSnapshot, ...orderTotals(items, taxRateSnapshot), items: { create: items }, statusHistory: { create: { status, changedById: actor.userId } } },
+          data: { shopId, orderNumber: `ORD-${randomUUID().toUpperCase()}`, type: input.type, status, tableSessionId, createdById: actor.userId, customerName: input.customerName, customerPhone: input.customerPhone, taxRateSnapshot, ...orderTotals(items, taxRateSnapshot), items: { create: items }, statusHistory: { create: { status, changedById: actor.userId } } },
           include: listInclude,
         });
         if (status === 'SUBMITTED') {

@@ -21,6 +21,8 @@ const targets = {
 type Targets = z.infer<z.ZodObject<typeof targets>>;
 const taskFields = {
   title: z.string().trim().min(2).max(160), description: z.string().trim().max(1000).optional(),
+  operationalType: z.enum(['WRITTEN_INSTRUCTION', 'CHECKLIST', 'PHOTO_EVIDENCE', 'ORDER_TAKING', 'KITCHEN_OPERATIONS', 'FOOD_PREPARATION', 'REMAINING_FOOD', 'BILLING_RECONCILIATION', 'CUSTOM']).optional(),
+  photoAllowed: z.boolean().optional(),
   photoRequired: z.boolean().optional(), requiredPhotoCount: z.number().int().min(1).max(10).optional(), approvalRequired: z.boolean().optional(),
   checklist: z.array(z.object({ label: z.string().trim().min(1).max(200), isRequired: z.boolean().default(true) })).max(50).optional(),
 };
@@ -129,7 +131,7 @@ tasksRouter.post('/:shopId', requireRole('MANAGER'), requireShop, async (req, re
       if (completionMode === 'INDIVIDUAL' && members.length !== 1) throw new ApiError(400, 'Individual assignments need one employee', 'TASK_ASSIGNMENT_SIZE');
       const groups = completionMode === 'INDIVIDUAL_COPIES' ? members.map((member) => [member]) : [members];
       const assignments = groups.map((group) => ({ id: randomUUID(), group }));
-      const base = { shopId, title: input.title, description: input.description, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode, priority: input.priority, photoRequired: input.photoRequired, requiredPhotoCount: input.photoRequired ? input.requiredPhotoCount ?? 1 : 0, approvalRequired: input.approvalRequired };
+      const base = { shopId, title: input.title, description: input.description, operationalType: input.operationalType, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode, priority: input.priority, photoAllowed: input.photoAllowed ?? input.photoRequired ?? false, photoRequired: input.photoRequired, requiredPhotoCount: input.photoRequired ? input.requiredPhotoCount ?? 1 : 0, approvalRequired: input.approvalRequired };
       const checklist = checklistRows(input.checklist);
       await tx.taskAssignment.createMany({ data: assignments.map(({ id }) => ({ ...base, id })) });
       await tx.taskAssignmentMember.createMany({ data: assignments.flatMap(({ id, group }) => group.map((member) => ({ assignmentId: id, ...member }))) });
@@ -161,12 +163,15 @@ tasksRouter.post('/:shopId/:taskId/complete', requireShop, async (req, res, next
       const member = task.members.find((row) => row.userId === userId)!;
       if (member.status === 'COMPLETED') return tx.taskAssignment.findUniqueOrThrow({ where: { id: task.id } });
       if (['COMPLETED', 'CANCELLED', 'REJECTED', 'AWAITING_APPROVAL'].includes(task.status)) throw new ApiError(409, 'Task is closed', 'TASK_CLOSED');
-      if (task.scheduledStart > new Date()) throw new ApiError(409, 'Task is not scheduled to start yet', 'TASK_NOT_STARTED');
+      const now = new Date();
+      if (task.scheduledStart > now) throw new ApiError(409, 'Task is not scheduled to start yet', 'TASK_NOT_STARTED');
+      if (task.scheduledEnd < now) throw new ApiError(409, 'Task deadline passed; ask a manager to reopen or extend it', 'TASK_DEADLINE_PASSED');
+      const earliestCompletion = new Date(Math.max(task.scheduledStart.getTime(), task.scheduledEnd.getTime() - 5 * 60 * 1000));
+      if (now < earliestCompletion) throw new ApiError(409, 'Task completion unlocks during the final five minutes of its scheduled time', 'TASK_COMPLETION_TOO_EARLY');
       const ids = new Set(input.checklistIds);
       if ([...ids].some((id) => !task.checklists.some((item) => item.id === id))) throw new ApiError(400, 'Select checklist items from this task', 'CHECKLIST_INVALID');
       if (task.checklists.some((item) => item.isRequired && !ids.has(item.id))) throw new ApiError(400, 'All required checklist items must be completed', 'CHECKLIST_INCOMPLETE');
       if (task.photoRequired && task.photoEvidence.length < Math.max(1, task.requiredPhotoCount)) throw new ApiError(400, 'Required photo evidence is missing', 'PHOTO_REQUIRED');
-      const now = new Date();
       await tx.taskAssignmentMember.update({ where: { id: member.id }, data: { status: 'COMPLETED' } });
       if (ids.size) await tx.taskChecklistResponse.createMany({ data: [...ids].map((checklistId) => ({ checklistId, userId, completed: true, completedAt: now })), skipDuplicates: true });
       await tx.taskCompletionRecord.create({ data: { assignmentId: task.id, shopId, userId } });
@@ -205,7 +210,7 @@ tasksRouter.patch('/:shopId/:taskId', requireRole('MANAGER'), requireShop, async
         if (input.checklist.length) await tx.taskChecklist.createMany({ data: checklistRows(input.checklist).map((item) => ({ assignmentId: taskId, ...item })) });
       }
       const photoRequired = input.photoRequired ?? task.photoRequired;
-      const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { title: input.title, description: input.description, scheduledStart, scheduledEnd, completionMode, priority: input.priority, photoRequired, requiredPhotoCount: photoRequired ? input.requiredPhotoCount ?? Math.max(1, task.requiredPhotoCount) : 0, approvalRequired: input.approvalRequired }, include: taskInclude });
+      const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { title: input.title, description: input.description, operationalType: input.operationalType, scheduledStart, scheduledEnd, completionMode, priority: input.priority, photoAllowed: input.photoAllowed ?? photoRequired, photoRequired, requiredPhotoCount: photoRequired ? input.requiredPhotoCount ?? Math.max(1, task.requiredPhotoCount) : 0, approvalRequired: input.approvalRequired }, include: taskInclude });
       await taskAudit(tx, req, 'TASK_UPDATED', 'task', taskId, JSON.parse(JSON.stringify(value)), JSON.parse(JSON.stringify(task)));
       await taskChanged(tx, shopId, taskId);
       return value;
@@ -239,7 +244,7 @@ tasksRouter.post('/:shopId/:taskId/duplicate', requireRole('MANAGER'), requireSh
       const task = await lockTask(tx, shopId, taskId);
       const members = await taskMembers(tx, shopId, hasTargets(input) ? input : { memberIds: task.members.map(({ userId }) => userId) });
       const completionMode = members.length > 1 ? 'COLLABORATIVE' : 'INDIVIDUAL';
-      const value = await tx.taskAssignment.create({ data: { shopId, title: `${task.title.slice(0, 155)} copy`, description: task.description, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode, priority: task.priority, photoRequired: task.photoRequired, requiredPhotoCount: task.requiredPhotoCount, approvalRequired: task.approvalRequired, members: { create: members }, checklists: { create: task.checklists.map(({ label, isRequired, sortOrder }) => ({ label, isRequired, sortOrder })) } } });
+      const value = await tx.taskAssignment.create({ data: { shopId, title: `${task.title.slice(0, 155)} copy`, description: task.description, operationalType: task.operationalType, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode, priority: task.priority, photoAllowed: task.photoAllowed, photoRequired: task.photoRequired, requiredPhotoCount: task.requiredPhotoCount, approvalRequired: task.approvalRequired, members: { create: members }, checklists: { create: task.checklists.map(({ label, isRequired, sortOrder }) => ({ label, isRequired, sortOrder })) } } });
       await taskAudit(tx, req, 'TASK_DUPLICATED', 'task', value.id, { sourceTaskId: taskId });
       await taskChanged(tx, shopId, value.id);
       return value;
@@ -288,7 +293,7 @@ tasksRouter.post('/:shopId/templates', requireRole('MANAGER'), requireShop, asyn
     const { shopId } = routeParams(req);
     const input = templateSchema.parse(req.body);
     const template = await prisma.$transaction(async (tx) => {
-      const value = await tx.taskTemplate.create({ data: { shopId, title: input.title, description: input.description, recurrence: input.recurrence, photoRequired: input.photoRequired, requiredPhotoCount: input.photoRequired ? input.requiredPhotoCount ?? 1 : 0, approvalRequired: input.approvalRequired, checklists: { create: checklistRows(input.checklist) } } });
+      const value = await tx.taskTemplate.create({ data: { shopId, title: input.title, description: input.description, operationalType: input.operationalType, photoAllowed: input.photoAllowed ?? input.photoRequired ?? false, recurrence: input.recurrence, photoRequired: input.photoRequired, requiredPhotoCount: input.photoRequired ? input.requiredPhotoCount ?? 1 : 0, approvalRequired: input.approvalRequired, checklists: { create: checklistRows(input.checklist) } } });
       await taskAudit(tx, req, 'TASK_TEMPLATE_CREATED', 'task_template', value.id, input);
       await taskChanged(tx, shopId);
       return value;
@@ -313,7 +318,7 @@ tasksRouter.patch('/:shopId/templates/:templateId', requireRole('MANAGER'), requ
         if (input.checklist.length) await tx.taskTemplateChecklist.createMany({ data: checklistRows(input.checklist).map((item) => ({ templateId, ...item })) });
       }
       const photoRequired = input.photoRequired ?? template.photoRequired;
-      const value = await tx.taskTemplate.update({ where: { id: templateId }, data: { title: input.title, description: input.description, recurrence: input.recurrence, photoRequired, requiredPhotoCount: photoRequired ? input.requiredPhotoCount ?? Math.max(1, template.requiredPhotoCount) : 0, approvalRequired: input.approvalRequired }, include: { checklists: { orderBy: { sortOrder: 'asc' } } } });
+      const value = await tx.taskTemplate.update({ where: { id: templateId }, data: { title: input.title, description: input.description, operationalType: input.operationalType, photoAllowed: input.photoAllowed ?? photoRequired, recurrence: input.recurrence, photoRequired, requiredPhotoCount: photoRequired ? input.requiredPhotoCount ?? Math.max(1, template.requiredPhotoCount) : 0, approvalRequired: input.approvalRequired }, include: { checklists: { orderBy: { sortOrder: 'asc' } } } });
       await taskAudit(tx, req, 'TASK_TEMPLATE_UPDATED', 'task_template', templateId, JSON.parse(JSON.stringify(value)), JSON.parse(JSON.stringify({ ...template, checklists: before })));
       await taskChanged(tx, shopId);
       return value;
