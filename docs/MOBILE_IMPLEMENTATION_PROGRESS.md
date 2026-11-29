@@ -92,3 +92,13 @@ Last updated: 29 November 2026
 - IMPLEMENTED: Finance uses dashboard/accounting summaries with branch and period filters. More exposes system health, business record search, audit activity, permission changes and system settings.
 - VERIFIED: Mobile strict TypeScript and whitespace checks passed. Android debug APK build is pending.
 - LIMIT: Finance/explorer records are currently read-only in the mobile client; write actions for purchases, expenses, payroll, refunds and backup operations remain in web/admin APIs.
+
+## 29 November 2026 ORDER_TAKING authorization and table-free entry
+
+- FIXED: `POST /api/orders/:shopId` now checks for a member's active `ORDER_TAKING` task in the requested branch, including valid assignment/member states and server-side scheduled bounds. The matching task row is shared-locked while the order is created. New order authorization is not based on the device clock.
+- FIXED: Dine-in creation no longer requires a table or active table session. Optional `seatingReference` is saved; legacy fixed-table/session fields remain supported.
+- ADDED: Nullable `Order.seatingReference` through additive migration `20261129210000_order_seating_reference`.
+- FIXED: Native Waiter/Cashier order entry requests customer name and mobile for both roles, exposes optional seating reference for Waiter, uses the assigned ORDER_TAKING window for the UI gate, reuses an idempotency key on request retries, and refreshes the dashboard on success.
+- VERIFIED: Applied pending migrations to disposable MySQL `restaurantos_mobile_test` on port 13318 only. Backend suite: 49 passed, 0 skipped. Backend lint/build, frontend lint/build, mobile strict typecheck and Android debug APK build passed.
+- VERIFIED: Installed the debug APK on the connected Android device. Metro was previously bound only to localhost, causing the attached `10.217.91.160:8081` connection failure. Restarting Metro with LAN hosting restored device reachability; the app loaded its bundle and showed the authenticated Waiter dashboard. Screenshot: `artifacts/native/waiter-dashboard-2026-11-29.png`.
+- REMAINING: Separate CustomerVisit entity and workspace; pagination/search/customer grid; full all-role native journeys; full security audit and release readiness. See `docs/FINAL_IMPLEMENTATION_PROGRESS.md` and `docs/NEXT_AGENT_HANDOVER.md`.

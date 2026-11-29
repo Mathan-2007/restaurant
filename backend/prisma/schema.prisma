@@ -70,6 +70,11 @@ enum OrderType {
   TAKEAWAY
 }
 
+enum CustomerVisitStatus {
+  OPEN
+  CANCELLED
+}
+
 enum TableStatus {
   AVAILABLE
   OCCUPIED
@@ -135,6 +140,7 @@ model User {
   sessions                 Session[]
   taskAssignments          TaskAssignmentMember[]
   ordersCreated            Order[]                  @relation("OrderCreator")
+  customerVisitsOpened     CustomerVisit[]          @relation("CustomerVisitCreator")
   revisions                OrderRevision[]
   auditLogs                AuditLog[]
   createdAt                DateTime                 @default(now())
@@ -175,6 +181,7 @@ model Shop {
   tables              RestaurantTable[]
   categories          MenuCategory[]
   orders              Order[]
+  customerVisits      CustomerVisit[]
   tasks               TaskAssignment[]
   inventory           InventoryItem[]
   auditLogs           AuditLog[]
@@ -452,6 +459,9 @@ model Order {
   status         OrderStatus          @default(DRAFT)
   tableSessionId String?
   tableSession   TableSession?        @relation(fields: [tableSessionId], references: [id])
+  seatingReference String?             @db.VarChar(80)
+  visitId          String?
+  visit            CustomerVisit?      @relation(fields: [visitId], references: [id])
   createdById    String
   createdBy      User                 @relation("OrderCreator", fields: [createdById], references: [id])
   customerName   String?              @db.VarChar(100)
@@ -475,6 +485,27 @@ model Order {
 
   @@index([shopId, status, createdAt])
   @@index([shopId, recognizedAt])
+}
+
+model CustomerVisit {
+  id               String              @id @default(cuid())
+  shopId           String
+  shop             Shop                @relation(fields: [shopId], references: [id])
+  visitNumber      String              @unique
+  type             OrderType
+  status           CustomerVisitStatus @default(OPEN)
+  customerName     String              @db.VarChar(100)
+  customerPhone    String              @db.VarChar(20)
+  seatingReference String?             @db.VarChar(80)
+  openedById       String
+  openedBy         User                @relation("CustomerVisitCreator", fields: [openedById], references: [id])
+  orders           Order[]
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+
+  @@index([shopId, status, updatedAt])
+  @@index([shopId, customerPhone])
+  @@index([shopId, customerName])
 }
 
 model OrderItem {

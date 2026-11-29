@@ -14,16 +14,23 @@ export const ordersRouter = Router();
 ordersRouter.use(requireAuth);
 
 const lineSchema = z.object({ id: z.string().min(1).max(191).optional(), menuItemId: z.string().min(1).max(191), quantity: z.number().int().min(1).max(99), instructions: z.string().trim().max(300).optional() });
-const createSchema = z.object({ type: z.enum(['DINE_IN', 'TAKEAWAY']), tableId: z.string().min(1).max(191).optional(), tableSessionId: z.string().min(1).max(191).optional(), customerName: z.string().trim().min(2).max(100).optional(), customerPhone: z.string().trim().min(7).max(20).optional(), items: z.array(lineSchema.omit({ id: true })).min(1).max(100) }).superRefine((input, ctx) => {
-  const count = Number(Boolean(input.tableId)) + Number(Boolean(input.tableSessionId));
-  if (count !== Number(input.type === 'DINE_IN')) {
-    ctx.addIssue({ code: 'custom', path: ['tableId'], message: 'Select one table or active table session for a dine-in order' });
+const createSchema = z.object({ type: z.enum(['DINE_IN', 'TAKEAWAY']), visitId: z.string().min(1).max(191).optional(), tableId: z.string().min(1).max(191).optional(), tableSessionId: z.string().min(1).max(191).optional(), seatingReference: z.string().trim().max(80).optional(), customerName: z.string().trim().min(2).max(100).optional(), customerPhone: z.string().trim().min(7).max(20).optional(), items: z.array(lineSchema.omit({ id: true })).min(1).max(100) }).superRefine((input, ctx) => {
+  if (input.tableId && input.tableSessionId) {
+    ctx.addIssue({ code: 'custom', path: ['tableId'], message: 'Choose a table or a table session, not both' });
+  }
+  if (input.type === 'TAKEAWAY' && (input.tableId || input.tableSessionId || input.seatingReference)) {
+    ctx.addIssue({ code: 'custom', path: ['seatingReference'], message: 'Takeaway orders cannot have a seating reference' });
   }
 });
 const editSchema = z.object({ version: z.number().int().min(1), reason: z.string().trim().min(3).max(300), items: z.array(lineSchema).min(1).max(100) });
 const listSchema = z.object({ page: z.coerce.number().int().min(1).max(100000).default(1), limit: z.coerce.number().int().min(1).max(50).default(20), status: z.enum(OrderStatus).optional() });
+const visitListSchema = z.object({ page: z.coerce.number().int().min(1).max(100000).default(1), limit: z.coerce.number().int().min(1).max(50).default(20), search: z.string().trim().max(120).default('') });
+const createVisitSchema = z.object({ type: z.enum(['DINE_IN', 'TAKEAWAY']), customerName: z.string().trim().min(2).max(100), customerPhone: z.string().trim().regex(/^\+?[0-9 ()-]{7,20}$/), seatingReference: z.string().trim().max(80).optional() }).superRefine((input, ctx) => {
+  if (input.type === 'TAKEAWAY' && input.seatingReference) ctx.addIssue({ code: 'custom', path: ['seatingReference'], message: 'Takeaway visits cannot have a seating reference' });
+});
 const readCommitted = { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted };
 const createScope = 'order.create';
+const createVisitScope = 'customer-visit.create';
 const tableSelection = { include: { table: { select: { id: true, number: true, name: true, status: true } } } } satisfies Prisma.Order$tableSessionArgs;
 const listInclude = { items: true, tableSession: tableSelection, kitchenTickets: { orderBy: { revisionNumber: 'desc' }, take: 1 }, payments: collectedPaymentSelection } satisfies Prisma.OrderInclude;
 
@@ -34,6 +41,21 @@ function isFullyFunded(order: { confirmedTotal: Prisma.Decimal | null; total: Pr
 function publicOrder<T extends Parameters<typeof isFullyFunded>[0]>(order: T) {
   const { payments: _payments, ...rest } = order;
   return { ...rest, paymentCollected: isFullyFunded(order) };
+}
+
+const visitSummaryOrders = {
+  select: { id: true, orderNumber: true, type: true, status: true, total: true, confirmedTotal: true, createdAt: true, items: { select: { id: true } } },
+  orderBy: { createdAt: 'asc' as const },
+};
+
+function publicVisit<T extends { status: string; orders: Array<{ status: string; total: Prisma.Decimal; confirmedTotal: Prisma.Decimal | null }> }>(visit: T) {
+  const activeOrders = visit.orders.filter((order) => order.status !== 'CANCELLED');
+  const total = activeOrders.reduce((sum, order) => sum.add(order.total), new Prisma.Decimal(0));
+  const paid = activeOrders.reduce((sum, order) => sum.add(order.confirmedTotal ?? 0), new Prisma.Decimal(0));
+  const allCancelled = visit.orders.length > 0 && activeOrders.length === 0;
+  const complete = activeOrders.length > 0 && activeOrders.every((order) => order.status === 'COMPLETED' && (order.confirmedTotal?.gte(order.total) ?? false));
+  const status = visit.status === 'CANCELLED' || allCancelled ? 'CANCELLED' : visit.orders.length === 0 ? 'OPEN' : complete ? 'COMPLETED' : 'ONGOING';
+  return { ...visit, status, total, paidAmount: paid, outstandingAmount: Prisma.Decimal.max(total.minus(paid), 0) };
 }
 
 function hash(value: unknown) {
@@ -48,12 +70,51 @@ function orderTotals(lines: { lineTotal: Prisma.Decimal }[], taxPercent: Prisma.
   return { subtotal, tax, total };
 }
 
-function localOrderTime(timezone: string) {
+function localOrderTime(timezone: string, now = new Date()) {
   try {
-    return new Intl.DateTimeFormat('en-GB', { timeZone: timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
+    return new Intl.DateTimeFormat('en-GB', { timeZone: timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
   } catch {
     throw new ApiError(409, 'The shop timezone is invalid. Update shop settings before taking orders.', 'SHOP_TIMEZONE_INVALID');
   }
+}
+
+async function requireActiveOrderTakingAssignment(tx: Prisma.TransactionClient, shopId: string, userId: string, now: Date) {
+  const assignments = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT a.id
+    FROM TaskAssignment a
+    INNER JOIN TaskAssignmentMember m ON m.assignmentId = a.id
+    WHERE a.shopId = ${shopId}
+      AND a.operationalType = 'ORDER_TAKING'
+      AND a.status IN ('SCHEDULED', 'AVAILABLE', 'IN_PROGRESS')
+      AND a.scheduledStart <= ${now}
+      AND a.scheduledEnd > ${now}
+      AND m.userId = ${userId}
+      AND m.status IN ('SCHEDULED', 'AVAILABLE', 'IN_PROGRESS')
+    LIMIT 1
+    FOR SHARE
+  `;
+  if (!assignments.length) {
+    throw new ApiError(403, 'You need an active ORDER_TAKING assignment to create new orders', 'ORDER_TAKING_TASK_REQUIRED');
+  }
+}
+
+function isWithinBranchOrderHours(settings: { orderStartTime: string | null; orderEndTime: string | null; timezone: string } | null, now: Date) {
+  if (!settings?.orderStartTime || !settings.orderEndTime) return true;
+  const current = localOrderTime(settings.timezone, now);
+  const start = settings.orderStartTime;
+  const end = settings.orderEndTime;
+  return start === end || (start < end ? current >= start && current < end : current >= start || current < end);
+}
+
+async function assertVisitWindow(tx: Prisma.TransactionClient, shopId: string, userId: string, type: 'DINE_IN' | 'TAKEAWAY', now: Date) {
+  await requireActiveOrderTakingAssignment(tx, shopId, userId, now);
+  const shop = await tx.shop.findFirst({ where: { id: shopId, active: true, archivedAt: null }, include: { settings: true } });
+  if (!shop) throw new ApiError(404, 'Shop not found', 'SHOP_NOT_FOUND');
+  if (!shop.isOpen) throw new ApiError(409, 'The shop is closed for orders', 'SHOP_CLOSED');
+  if (type === 'DINE_IN' ? shop.settings?.dineInAvailable === false : shop.settings?.takeawayAvailable === false) {
+    throw new ApiError(409, 'This order type is disabled for the shop', 'ORDER_TYPE_DISABLED');
+  }
+  if (!isWithinBranchOrderHours(shop.settings, now)) throw new ApiError(409, 'The shop is outside its order-taking hours', 'SHOP_ORDER_HOURS');
 }
 
 async function availableMenu(tx: Prisma.TransactionClient, shopId: string, ids: string[]) {
@@ -80,6 +141,83 @@ ordersRouter.get('/:shopId', requireShop, async (req, res, next) => {
       prisma.order.count({ where }),
     ]);
     ok(res, { items: items.map(publicOrder), pagination: { page, limit, total, pages: Math.ceil(total / limit) } });
+  } catch (error) { next(error); }
+});
+
+ordersRouter.get('/:shopId/visits', requireShop, async (req, res, next) => {
+  try {
+    const { shopId } = routeParams(req);
+    const { page, limit, search } = visitListSchema.parse(req.query);
+    const where: Prisma.CustomerVisitWhereInput = {
+      shopId,
+      ...(search ? { OR: [
+        { customerName: { contains: search } }, { customerPhone: { contains: search } },
+        { visitNumber: { contains: search } }, { orders: { some: { orderNumber: { contains: search } } } },
+      ] } : {}),
+    };
+    const [items, total] = await Promise.all([
+      prisma.customerVisit.findMany({ where, include: { orders: visitSummaryOrders }, orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * limit, take: limit }),
+      prisma.customerVisit.count({ where }),
+    ]);
+    ok(res, { items: items.map(publicVisit), pagination: { page, limit, total, pages: Math.ceil(total / limit) } });
+  } catch (error) { next(error); }
+});
+
+ordersRouter.post('/:shopId/visits', requireRole('WAITER', 'CASHIER'), requireShop, async (req, res, next) => {
+  try {
+    const { shopId } = routeParams(req);
+    const input = createVisitSchema.parse(req.body);
+    const actor = req.auth!;
+    if ((actor.role === 'WAITER' && input.type !== 'DINE_IN') || (actor.role === 'CASHIER' && input.type !== 'TAKEAWAY')) {
+      throw new ApiError(403, 'Your role cannot create this visit type', 'ORDER_ROLE');
+    }
+    const suppliedKey = req.headers['idempotency-key'];
+    if (typeof suppliedKey !== 'string' || suppliedKey.length < 8 || suppliedKey.length > 200) throw new ApiError(400, 'An idempotency key is required', 'IDEMPOTENCY_REQUIRED');
+    const key = hash([createVisitScope, shopId, actor.userId, suppliedKey]);
+    const fingerprint = hash(input);
+    const previous = await replay(key, fingerprint);
+    if (previous) { ok(res, previous); return; }
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        await tx.idempotencyKey.create({ data: { key, scope: createVisitScope, actorId: actor.userId, shopId, fingerprint, expiresAt: new Date(Date.now() + 86_400_000) } });
+        await tx.$queryRaw`SELECT id FROM Shop WHERE id = ${shopId} FOR UPDATE`;
+        const now = new Date();
+        await assertVisitWindow(tx, shopId, actor.userId, input.type, now);
+        const visit = await tx.customerVisit.create({ data: {
+          shopId, visitNumber: `VIS-${randomUUID().toUpperCase()}`, type: input.type,
+          customerName: input.customerName, customerPhone: input.customerPhone,
+          seatingReference: input.seatingReference || null, openedById: actor.userId,
+        }, include: { orders: visitSummaryOrders } });
+        await tx.auditLog.create({ data: { shopId, actorId: actor.userId, module: 'ORDERS', action: 'CUSTOMER_VISIT_CREATED', resourceType: 'customer_visit', resourceId: visit.id, requestId: String(req.headers['x-request-id']), afterJson: { visitNumber: visit.visitNumber, type: visit.type } } });
+        await tx.outboxEvent.create({ data: { type: 'customer.visit.created', payload: { shopId, visitId: visit.id } } });
+        const value = publicVisit(visit);
+        await tx.idempotencyKey.update({ where: { key }, data: { resultJson: JSON.parse(JSON.stringify(value)) } });
+        return value;
+      }, readCommitted);
+      ok(res, result, 201);
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+      const raced = await replay(key, fingerprint);
+      if (!raced) throw error;
+      ok(res, raced);
+    }
+  } catch (error) { next(error); }
+});
+
+ordersRouter.get('/:shopId/visits/:visitId', requireShop, async (req, res, next) => {
+  try {
+    const { shopId, visitId } = routeParams(req);
+    const visit = await prisma.customerVisit.findFirst({
+      where: { id: visitId, shopId },
+      include: {
+        orders: {
+          include: { ...listInclude, revisions: { orderBy: { revisionNumber: 'desc' } }, statusHistory: { orderBy: { createdAt: 'asc' } }, kitchenTickets: { include: { items: true }, orderBy: { revisionNumber: 'desc' } } },
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+    });
+    if (!visit) throw new ApiError(404, 'Customer visit not found', 'CUSTOMER_VISIT_NOT_FOUND');
+    ok(res, publicVisit({ ...visit, orders: visit.orders.map(publicOrder) }));
   } catch (error) { next(error); }
 });
 
@@ -129,6 +267,8 @@ ordersRouter.post('/:shopId', requireRole('WAITER', 'CASHIER'), requireShop, asy
         const shop = await tx.shop.findFirst({ where: { id: shopId, active: true }, include: { settings: true } });
         if (!shop) throw new ApiError(404, 'Shop not found', 'SHOP_NOT_FOUND');
         if (!shop.isOpen) throw new ApiError(409, 'The shop is closed for orders', 'SHOP_CLOSED');
+        const now = new Date();
+        await requireActiveOrderTakingAssignment(tx, shopId, actor.userId, now);
         const settings = shop.settings;
         if (input.type === 'DINE_IN' ? settings?.dineInAvailable === false : settings?.takeawayAvailable === false) {
           throw new ApiError(409, 'This order type is disabled for the shop', 'ORDER_TYPE_DISABLED');
@@ -140,6 +280,13 @@ ordersRouter.post('/:shopId', requireRole('WAITER', 'CASHIER'), requireShop, asy
           const isWithinHours = start === end || (start < end ? now >= start && now < end : now >= start || now < end);
           if (!isWithinHours) throw new ApiError(409, 'The shop is outside its order-taking hours', 'SHOP_ORDER_HOURS');
         }
+        let visit: { id: string; type: 'DINE_IN' | 'TAKEAWAY'; status: 'OPEN' | 'CANCELLED'; customerName: string; customerPhone: string; seatingReference: string | null } | null = null;
+        if (input.visitId) {
+          await tx.$queryRaw`SELECT id FROM CustomerVisit WHERE id = ${input.visitId} AND shopId = ${shopId} FOR SHARE`;
+          visit = await tx.customerVisit.findFirst({ where: { id: input.visitId, shopId } });
+          if (!visit || visit.status !== 'OPEN') throw new ApiError(404, 'Open customer visit not found', 'CUSTOMER_VISIT_NOT_FOUND');
+          if (visit.type !== input.type) throw new ApiError(409, 'Order type must match the customer visit', 'CUSTOMER_VISIT_TYPE');
+        }
         const menu = await availableMenu(tx, shopId, input.items.map((item) => item.menuItemId));
         const items = input.items.map((line) => {
           const item = menu.get(line.menuItemId)!;
@@ -147,11 +294,12 @@ ordersRouter.post('/:shopId', requireRole('WAITER', 'CASHIER'), requireShop, asy
         });
         const status = initialOrderStatus(input.type, settings?.takeawayStartsBeforePayment ?? false);
         const taxRateSnapshot = settings?.taxPercent ?? new Prisma.Decimal(0);
-        const tableSessionId = input.type === 'DINE_IN' ? await openOrderTableSession(tx, shopId, input.tableId, input.tableSessionId) : null;
+        const tableSessionId = input.type === 'DINE_IN' && (input.tableId || input.tableSessionId) ? await openOrderTableSession(tx, shopId, input.tableId, input.tableSessionId) : null;
         const created = await tx.order.create({
-          data: { shopId, orderNumber: `ORD-${randomUUID().toUpperCase()}`, type: input.type, status, tableSessionId, createdById: actor.userId, customerName: input.customerName, customerPhone: input.customerPhone, taxRateSnapshot, ...orderTotals(items, taxRateSnapshot), items: { create: items }, statusHistory: { create: { status, changedById: actor.userId } } },
+          data: { shopId, orderNumber: `ORD-${randomUUID().toUpperCase()}`, type: input.type, status, tableSessionId, visitId: visit?.id, seatingReference: visit?.seatingReference ?? input.seatingReference ?? null, createdById: actor.userId, customerName: visit?.customerName ?? input.customerName, customerPhone: visit?.customerPhone ?? input.customerPhone, taxRateSnapshot, ...orderTotals(items, taxRateSnapshot), items: { create: items }, statusHistory: { create: { status, changedById: actor.userId } } },
           include: listInclude,
         });
+        if (visit) await tx.customerVisit.update({ where: { id: visit.id }, data: { updatedAt: now } });
         if (status === 'SUBMITTED') {
           const ticket = await createKitchenTicket(tx, created);
           created.kitchenTickets.push(ticket);

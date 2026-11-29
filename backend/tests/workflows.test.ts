@@ -36,6 +36,15 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
       const user = await prisma.user.create({ data: { email, fullName: name, passwordHash, roleId: role.id } });
       if (name === 'MANAGER') await prisma.managerShopAssignment.create({ data: { shopId, userId: user.id } });
       else if (name !== 'ADMIN') await prisma.employeeShopAssignment.create({ data: { shopId, userId: user.id } });
+      if (name === 'WAITER' || name === 'CASHIER') {
+        const now = new Date();
+        await prisma.taskAssignment.create({ data: {
+          shopId, title: 'Test order-taking window', operationalType: 'ORDER_TAKING',
+          scheduledStart: new Date(now.getTime() - 60 * 60 * 1000),
+          scheduledEnd: new Date(now.getTime() + 60 * 60 * 1000),
+          members: { create: { userId: user.id } },
+        } });
+      }
       const agent = request.agent(app);
       const login = await agent.post('/api/auth/login').send({ email, password });
       expect(login.status, JSON.stringify(login.body)).toBe(200);
@@ -76,6 +85,102 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     expect(paid.body.data.invoice.id).toBe(invoice.body.data.id);
     expect((await prisma.restaurantTable.findUniqueOrThrow({ where: { id: tableId } })).status).toBe('CLEANING');
     expect((await post('WAITER', `/api/orders/${shopId}/tables/${tableId}/cleaned`)).status).toBe(200);
+  });
+
+  it('creates table-free dine-in visits and permits independent visits to share a seating reference', async () => {
+    const first = await post('WAITER', `/api/orders/${shopId}`, {
+      type: 'DINE_IN', seatingReference: 'Patio 4', customerName: 'Alex Guest', customerPhone: '5551234567',
+      items: [{ menuItemId, quantity: 1 }],
+    }, randomUUID());
+    const second = await post('WAITER', `/api/orders/${shopId}`, {
+      type: 'DINE_IN', seatingReference: 'Patio 4', customerName: 'Sam Guest', customerPhone: '5557654321',
+      items: [{ menuItemId, quantity: 1 }],
+    }, randomUUID());
+    for (const response of [first, second]) expect(response.status, JSON.stringify(response.body)).toBe(201);
+    expect(first.body.data.id).not.toBe(second.body.data.id);
+    expect(first.body.data.tableSessionId).toBe(null);
+    expect(first.body.data.seatingReference).toBe('Patio 4');
+  });
+
+  it('creates idempotent customer visits, links multiple orders, and keeps partial-payment visits ongoing', async () => {
+    const visitKey = randomUUID();
+    const visitBody = { type: 'DINE_IN', customerName: 'Repeat Guest', customerPhone: '5552468101', seatingReference: 'Window side' };
+    const firstVisit = await post('WAITER', `/api/orders/${shopId}/visits`, visitBody, visitKey);
+    const retriedVisit = await post('WAITER', `/api/orders/${shopId}/visits`, visitBody, visitKey);
+    expect(firstVisit.status, JSON.stringify(firstVisit.body)).toBe(201);
+    expect(retriedVisit.status, JSON.stringify(retriedVisit.body)).toBe(200);
+    expect(retriedVisit.body.data.id).toBe(firstVisit.body.data.id);
+
+    const secondVisit = await post('WAITER', `/api/orders/${shopId}/visits`, visitBody, randomUUID());
+    expect(secondVisit.status, JSON.stringify(secondVisit.body)).toBe(201);
+    expect(secondVisit.body.data.id).not.toBe(firstVisit.body.data.id);
+
+    const orderBody = { type: 'DINE_IN', visitId: firstVisit.body.data.id, items: [{ menuItemId, quantity: 1 }] };
+    const firstOrder = await post('WAITER', `/api/orders/${shopId}`, orderBody, randomUUID());
+    const secondOrder = await post('WAITER', `/api/orders/${shopId}`, orderBody, randomUUID());
+    for (const response of [firstOrder, secondOrder]) expect(response.status, JSON.stringify(response.body)).toBe(201);
+    expect(firstOrder.body.data.visitId).toBe(firstVisit.body.data.id);
+    expect(firstOrder.body.data.customerName).toBe('Repeat Guest');
+    expect(firstOrder.body.data.seatingReference).toBe('Window side');
+
+    const waiter = accounts.get('WAITER')!.agent;
+    const workspace = await waiter.get(`/api/orders/${shopId}/visits/${firstVisit.body.data.id}`);
+    expect(workspace.status).toBe(200);
+    expect(workspace.body.data.orders).toHaveLength(2);
+    expect(workspace.body.data.status).toBe('ONGOING');
+    const search = await waiter.get(`/api/orders/${shopId}/visits?search=${encodeURIComponent(secondVisit.body.data.visitNumber)}`);
+    expect(search.body.data.items.map((row: { id: string }) => row.id)).toContain(secondVisit.body.data.id);
+    expect((await waiter.get('/api/orders/not-a-shop/visits')).status).toBe(403);
+
+    const takeawayVisit = await post('CASHIER', `/api/orders/${shopId}/visits`, {
+      type: 'TAKEAWAY', customerName: 'Partial Guest', customerPhone: '5550001122',
+    }, randomUUID());
+    expect(takeawayVisit.status, JSON.stringify(takeawayVisit.body)).toBe(201);
+    const takeaway = await post('CASHIER', `/api/orders/${shopId}`, {
+      type: 'TAKEAWAY', visitId: takeawayVisit.body.data.id, items: [{ menuItemId, quantity: 1 }],
+    }, randomUUID());
+    expect(takeaway.status, JSON.stringify(takeaway.body)).toBe(201);
+    const partial = await post('CASHIER', `/api/payments/${shopId}/${takeaway.body.data.id}/pay`, {
+      methodCode: 'UPI', amount: '1.00', reference: `VISIT-${tag}`, manualConfirmed: true,
+    }, randomUUID());
+    expect(partial.status, JSON.stringify(partial.body)).toBe(200);
+    const partialWorkspace = await accounts.get('CASHIER')!.agent.get(`/api/orders/${shopId}/visits/${takeawayVisit.body.data.id}`);
+    expect(partialWorkspace.body.data.status).toBe('ONGOING');
+    expect(partialWorkspace.body.data.paidAmount).toBe('1');
+    expect(partialWorkspace.body.data.outstandingAmount).toBe('9.5');
+  });
+
+  it('requires an active server-time ORDER_TAKING assignment for every new order', async () => {
+    const waiterRole = await prisma.role.findUniqueOrThrow({ where: { name: 'WAITER' } });
+    const passwordHash = await argon2.hash(password);
+    async function makeWaiter(emailPrefix: string, scheduledStart: Date, scheduledEnd: Date) {
+      const user = await prisma.user.create({ data: { email: `${emailPrefix}-${tag}@restaurant.test`, fullName: emailPrefix, passwordHash, roleId: waiterRole.id } });
+      await prisma.employeeShopAssignment.create({ data: { shopId, userId: user.id } });
+      if (scheduledEnd.getTime() !== 0) {
+        await prisma.taskAssignment.create({ data: {
+          shopId, title: emailPrefix, operationalType: 'ORDER_TAKING', scheduledStart, scheduledEnd,
+          members: { create: { userId: user.id } },
+        } });
+      }
+      const agent = request.agent(app);
+      const login = await agent.post('/api/auth/login').send({ email: user.email, password });
+      expect(login.status).toBe(200);
+      const csrf = login.body.data.csrfToken as string;
+      const response = await agent.post(`/api/orders/${shopId}`).set('X-CSRF-Token', csrf).set('Idempotency-Key', randomUUID()).send({
+        type: 'DINE_IN', items: [{ menuItemId, quantity: 1 }], clientTime: '2099-01-01T00:00:00.000Z',
+      });
+      await prisma.employeeShopAssignment.delete({ where: { userId_shopId: { userId: user.id, shopId } } });
+      return response;
+    }
+
+    const absent = await makeWaiter('unassigned-order-taker', new Date(0), new Date(0));
+    const futureStart = new Date(Date.now() + 60_000);
+    const beforeWindow = await makeWaiter('future-order-taker', futureStart, new Date(Date.now() + 3_600_000));
+    const afterWindow = await makeWaiter('expired-order-taker', new Date(Date.now() - 3_600_000), new Date(Date.now() - 60_000));
+    for (const response of [absent, beforeWindow, afterWindow]) {
+      expect(response.status, JSON.stringify(response.body)).toBe(403);
+      expect(response.body.error.code).toBe('ORDER_TAKING_TASK_REQUIRED');
+    }
   });
 
   it('releases a takeaway only after split collection, handles retries and reconciles partial and full refunds', async () => {
@@ -354,6 +459,14 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
       data: { code: `FIN-${tag}`, name: 'Finance fixture branch', isOpen: true, settings: { create: { taxPercent: 10 } } },
     });
     const branch = local.id;
+    const cashierId = (await accounts.get('CASHIER')!.agent.get('/api/auth/me')).body.data.id as string;
+    await prisma.employeeShopAssignment.create({ data: { shopId: branch, userId: cashierId } });
+    const now = new Date();
+    await prisma.taskAssignment.create({ data: {
+      shopId: branch, title: 'Finance fixture order-taking', operationalType: 'ORDER_TAKING',
+      scheduledStart: new Date(now.getTime() - 60 * 60 * 1000), scheduledEnd: new Date(now.getTime() + 60 * 60 * 1000),
+      members: { create: { userId: cashierId } },
+    } });
     const summaryUrl = `/api/admin/finance/summary?branchIds=${branch}`;
     const admin = accounts.get('ADMIN')!;
     const send = (path: string, body: object, key?: string) => post('ADMIN', path, body, key);
@@ -381,10 +494,16 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
       expectedVersion, reason: 'Set tested recipe portion', ingredients: [{ inventoryItemId: ingredient, quantity, unit: 'G' }],
     });
     expect((await recipe(0, '500')).status).toBe(200);
-    const ordered = await send(`/api/orders/${branch}`, { type: 'TAKEAWAY', items: [{ menuItemId: menu.id, quantity: 2 }] }, randomUUID());
+    const cashier = accounts.get('CASHIER')!;
+    const cashierPost = (path: string, body: object, key?: string) => {
+      const call = cashier.agent.post(path).set('X-CSRF-Token', cashier.csrf);
+      if (key) call.set('Idempotency-Key', key);
+      return call.send(body);
+    };
+    const ordered = await cashierPost(`/api/orders/${branch}`, { type: 'TAKEAWAY', items: [{ menuItemId: menu.id, quantity: 2 }] }, randomUUID());
     expect(ordered.status, JSON.stringify(ordered.body)).toBe(201);
     const orderId = ordered.body.data.id;
-    const paid = await send(`/api/payments/${branch}/${orderId}/pay`, { methodCode: 'CASH', receivedAmount: '55.00' }, randomUUID());
+    const paid = await cashierPost(`/api/payments/${branch}/${orderId}/pay`, { methodCode: 'CASH', receivedAmount: '55.00' }, randomUUID());
     expect(paid.status, JSON.stringify(paid.body)).toBe(200);
     const depositPeriod = await admin.agent.get(summaryUrl);
     expect(depositPeriod.body.data.sales.grossSales).toBe('0.00');
