@@ -1,11 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
-import { apiRequest, apiUpload } from '../services/api';
+import { apiRequest, apiRequestIdempotent, apiUpload } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
 import { SlideToComplete } from '../components/SlideToComplete';
 import { CustomerVisitsPanel } from '../components/CustomerVisitsPanel';
+import { OperationalTaskSchedule } from '../components/OperationalTaskSchedule';
+import { connectShopSocket, disconnectShopSocket } from '../services/socket';
+import { useLiveClock } from '../hooks/useLiveClock';
+import { tasksForBranchDay } from '../utils/operationalSchedule';
 import { colors, radius, spacing } from '../theme/theme';
 
 type Tender = 'CASH' | 'UPI' | 'CARD';
@@ -29,9 +33,10 @@ export function CashierHomeScreen() {
   const [taskChecks, setTaskChecks] = useState<string[]>([]);
   const [taskEvidenceBusy, setTaskEvidenceBusy] = useState(false);
   const [taskBusy, setTaskBusy] = useState(false);
-  const [clockNow, setClockNow] = useState(() => new Date());
+  const clockNow = useLiveClock(30_000, () => { void load(); });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const handledPaymentEvents = useRef(new Set<string>());
 
   const load = useCallback(async () => {
     if (!selectedShopId) { setLoading(false); setError('No branch is assigned to this account'); return; }
@@ -52,12 +57,38 @@ export function CashierHomeScreen() {
   }, [selectedShopId]);
 
   useEffect(() => { setLoading(true); void load(); }, [load]);
-  useEffect(() => { const timer = setInterval(() => setClockNow(new Date()), 30_000); return () => clearInterval(timer); }, []);
-
+  useEffect(() => {
+    if (!selectedShopId) return;
+    let active = true;
+    let unsubscribe = () => {};
+    void connectShopSocket(selectedShopId, (eventName, eventId) => {
+      if (!active) return;
+      if (eventName === 'payment.requested') {
+        if (eventId && handledPaymentEvents.current.has(eventId)) return;
+        if (eventId) {
+          handledPaymentEvents.current.add(eventId);
+          if (handledPaymentEvents.current.size > 200) handledPaymentEvents.current.clear();
+        }
+        void load();
+        Alert.alert('Payment requested', 'A waiter has requested payment. The cashier dashboard is refreshing.');
+      } else if (['order.created', 'order.updated', 'order.status', 'payment.confirmed'].includes(eventName)) {
+        void load();
+      }
+    }).then((stop) => {
+      if (active) unsubscribe = stop;
+      else stop();
+    }).catch(() => {});
+    return () => {
+      active = false;
+      unsubscribe();
+      disconnectShopSocket();
+    };
+  }, [selectedShopId, load]);
   const sortedTasks = useMemo(() => [...tasks].sort((a, b) => new Date(a.scheduledStart).getTime() - new Date(b.scheduledStart).getTime()), [tasks]);
   const branch = [...(user?.employeeShops ?? []), ...(user?.managerShops ?? [])].find((shop) => shop.id === selectedShopId);
   const now = clockNow;
   const timeZone = shopSettings?.timezone ?? 'Asia/Kolkata';
+  const scheduleTasks = useMemo(() => tasksForBranchDay(tasks, timeZone, now), [tasks, timeZone, now]);
   const time = (value: string) => new Intl.DateTimeFormat('en-IN', { timeZone, hour: '2-digit', minute: '2-digit' }).format(new Date(value));
   const orderWindowActive = tasks.some((task) => {
     const member = task.members?.find((row: any) => row.userId === user?.id);
@@ -69,8 +100,8 @@ export function CashierHomeScreen() {
       && now.getTime() < new Date(task.scheduledEnd).getTime();
   });
   const legacyOrders = orders.filter((order) => !order.visitId);
-  const currentTask = sortedTasks.find((task) => !['COMPLETED', 'CANCELLED'].includes(task.status) && new Date(task.scheduledStart).getTime() <= now.getTime() && new Date(task.scheduledEnd).getTime() >= now.getTime()) ?? null;
-  const taskTooEarly = currentTask ? now.getTime() < Math.max(new Date(currentTask.scheduledStart).getTime(), new Date(currentTask.scheduledEnd).getTime() - 5 * 60_000) : true;
+  const currentTask = sortedTasks.find((task) => !['COMPLETED', 'CANCELLED'].includes(task.status) && new Date(task.scheduledStart).getTime() <= now.getTime() && new Date(task.scheduledEnd).getTime() > now.getTime()) ?? null;
+  const completionLocked = currentTask ? now.getTime() < Math.max(new Date(currentTask.scheduledStart).getTime(), new Date(currentTask.scheduledEnd).getTime() - 5 * 60_000) : true;
   const requiredChecksDone = currentTask?.checklists?.every((item: any) => !item.isRequired || taskChecks.includes(item.id) || item.responses?.some((response: any) => response.userId === user?.id && response.completed)) ?? true;
   const ownPhotoCount = currentTask?.photoEvidence?.filter((photo: any) => photo.userId === user?.id).length ?? 0;
 
@@ -100,7 +131,7 @@ export function CashierHomeScreen() {
     finally { setTaskBusy(false); }
   }
 
-  async function openOrder(order: any) {
+  async function openOrder(order: any): Promise<any | undefined> {
     if (!selectedShopId) return;
     setSelectedOrder(order); setCheckout(null); setAmount(''); setCashReceived(''); setReference(''); setVerified(false); setTender('CASH');
     try {
@@ -109,6 +140,7 @@ export function CashierHomeScreen() {
       const totals = await apiRequest<any>(`/api/payments/${selectedShopId}/${order.id}/checkout`);
       setCheckout(totals); setAmount(String(totals.outstanding ?? ''));
       setCashReceived(String(totals.outstanding ?? ''));
+      return detail;
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to open order details'); }
   }
 
@@ -120,13 +152,37 @@ export function CashierHomeScreen() {
     if (tender !== 'CASH' && !reference.trim()) { setError('Enter the UPI or card reference'); return; }
     setPaying(true); setError(null);
     try {
-      await apiRequest(`/api/payments/${selectedShopId}/${selectedOrder.id}/pay`, {
-        method: 'POST', headers: { 'Idempotency-Key': `cashier-${Date.now()}-${Math.random()}` },
+      await apiRequestIdempotent(`/api/payments/${selectedShopId}/${selectedOrder.id}/pay`, {
+        method: 'POST',
         body: JSON.stringify({ methodCode: tender, amount: String(entered), manualConfirmed: true, ...(tender === 'CASH' ? { receivedAmount: String(Number(cashReceived)) } : { reference: reference.trim() }) }),
-      }, true);
+      }, 'payment.collect');
       await openOrder(selectedOrder); await load();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Payment could not be recorded'); }
     finally { setPaying(false); }
+  }
+
+  async function completeTakeawayHandover() {
+    if (!selectedShopId || !selectedOrder || !checkout || paying) return;
+    if (selectedOrder.type !== 'TAKEAWAY' || selectedOrder.status !== 'READY' || Number(checkout.outstanding) > 0) {
+      setError('A takeaway can be handed over after it is ready and fully paid');
+      return;
+    }
+    setPaying(true); setError(null);
+    try {
+      await apiRequest(`/api/orders/${selectedShopId}/${selectedOrder.id}/status`, {
+        method: 'POST', body: JSON.stringify({ status: 'COMPLETED' }),
+      }, true);
+      await openOrder(selectedOrder);
+      await load();
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : 'Takeaway handover could not be recorded';
+      // The server may have committed even if the response was lost; refresh before
+      // asking the cashier to retry so a completed handover is shown accurately.
+      const refreshed = await openOrder(selectedOrder);
+      await load();
+      if (refreshed?.status === 'COMPLETED') return;
+      setError(message);
+    } finally { setPaying(false); }
   }
 
   if (loading) return <SafeAreaView style={styles.center}><ActivityIndicator color={colors.primary}/><Text style={styles.muted}>Loading cashier workspace…</Text></SafeAreaView>;
@@ -136,24 +192,17 @@ export function CashierHomeScreen() {
       <View style={styles.header}><View style={{ flex: 1 }}><Text style={styles.eyebrow}>{branch?.name ?? 'BRANCH'} · CASHIER</Text><Text style={styles.heading}>My dashboard</Text><Text style={styles.muted}>{new Intl.DateTimeFormat('en-IN', { weekday: 'long', day: 'numeric', month: 'long' }).format(now)}</Text></View><Pressable accessibilityRole="button" accessibilityLabel="Log out" onPress={() => void logout()} style={styles.profile}><Text style={styles.profileText}>{user?.name?.[0] ?? 'C'}</Text></Pressable></View>
       {error ? <Text style={styles.error}>{error}</Text> : null}
 
-      <View style={styles.row}><Text style={styles.sectionTitle}>Today’s schedule</Text><Text style={styles.muted}>Manager assigned</Text></View>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.taskList}>
-        {sortedTasks.map((task) => {
-          const done = task.status === 'COMPLETED'; const overdue = task.status === 'OVERDUE';
-          return <View key={task.id} style={[styles.taskTile, done && styles.taskDone, overdue && styles.taskOverdue]}><Text style={styles.taskTime}>{time(task.scheduledStart)} – {time(task.scheduledEnd)}</Text><Text style={styles.taskTitle} numberOfLines={2}>{task.title}</Text><Text style={styles.taskState}>{done ? '✓ Completed' : overdue ? 'Overdue' : statusLabel(task.status)}</Text></View>;
-        })}
-        {!sortedTasks.length ? <Text style={styles.muted}>No assigned tasks for today.</Text> : null}
-      </ScrollView>
+      <OperationalTaskSchedule tasks={scheduleTasks} timeZone={timeZone} now={now} userId={user?.id} note="Manager assigned"/>
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>Current task</Text>
         {currentTask ? <><Text style={styles.taskTitle}>{currentTask.title}</Text><Text style={styles.muted}>{time(currentTask.scheduledStart)} – {time(currentTask.scheduledEnd)} · Assigned by manager</Text>
           {(currentTask.checklists ?? []).map((item: any) => {
             const checked = taskChecks.includes(item.id) || item.responses?.some((response: any) => response.userId === user?.id && response.completed);
-            return <Pressable key={item.id} disabled={taskTooEarly || currentTask.status === 'COMPLETED' || item.responses?.some((response: any) => response.userId === user?.id && response.completed)} onPress={() => setTaskChecks((ids) => ids.includes(item.id) ? ids.filter((id) => id !== item.id) : [...ids, item.id])} style={styles.checkRow}><View style={[styles.check, checked && styles.checkOn]}><Text style={styles.checkMark}>{checked ? '✓' : ''}</Text></View><Text style={styles.verifyText}>{item.label}{item.isRequired ? ' *' : ''}</Text></Pressable>;
+            return <Pressable key={item.id} disabled={currentTask.status === 'COMPLETED' || item.responses?.some((response: any) => response.userId === user?.id && response.completed)} onPress={() => setTaskChecks((ids) => ids.includes(item.id) ? ids.filter((id) => id !== item.id) : [...ids, item.id])} style={styles.checkRow}><View style={[styles.check, checked && styles.checkOn]}><Text style={styles.checkMark}>{checked ? '✓' : ''}</Text></View><Text style={styles.verifyText}>{item.label}{item.isRequired ? ' *' : ''}</Text></Pressable>;
           })}
-          {currentTask.photoRequired || currentTask.photoAllowed ? <Pressable disabled={taskEvidenceBusy || taskTooEarly} onPress={() => void captureTaskEvidence()} style={styles.evidence}><Text style={styles.evidenceText}>{taskEvidenceBusy ? 'Uploading photo…' : `${currentTask.photoRequired ? 'Required' : 'Optional'} camera evidence · ${ownPhotoCount}${currentTask.photoRequired ? `/${currentTask.requiredPhotoCount ?? 1}` : ''}`}</Text></Pressable> : null}
-          {taskTooEarly ? <Text style={styles.muted}>Completion unlocks during the final five minutes of the task.</Text> : null}
-          <SlideToComplete label="Slide to complete task" disabled={taskTooEarly || !requiredChecksDone || (currentTask.photoRequired && ownPhotoCount < Math.max(1, currentTask.requiredPhotoCount ?? 1)) || taskBusy} loading={taskBusy} onComplete={() => void completeTask()}/>
+          {currentTask.photoRequired || currentTask.photoAllowed ? <Pressable disabled={taskEvidenceBusy} onPress={() => void captureTaskEvidence()} style={styles.evidence}><Text style={styles.evidenceText}>{taskEvidenceBusy ? 'Uploading photo…' : `${currentTask.photoRequired ? 'Required' : 'Optional'} camera evidence · ${ownPhotoCount}${currentTask.photoRequired ? `/${currentTask.requiredPhotoCount ?? 1}` : ''}`}</Text></Pressable> : null}
+          {completionLocked ? <Text style={styles.muted}>Completion unlocks during the final five minutes of the task.</Text> : null}
+          <SlideToComplete label="Slide to complete task" disabled={completionLocked || !requiredChecksDone || (currentTask.photoRequired && ownPhotoCount < Math.max(1, currentTask.requiredPhotoCount ?? 1)) || taskBusy} loading={taskBusy} onComplete={() => void completeTask()}/>
         </> : <Text style={styles.muted}>No active task is scheduled right now.</Text>}
       </View>
 
@@ -171,7 +220,9 @@ export function CashierHomeScreen() {
       <SafeAreaView style={styles.safe} edges={['top']}><ScrollView contentContainerStyle={styles.modalContent}>
         <Pressable onPress={() => setSelectedOrder(null)} style={styles.back}><Text style={styles.backText}>‹  All orders</Text></Pressable>
         {selectedOrder ? <><View style={styles.card}><View style={styles.row}><Text style={styles.heading}>{selectedOrder.customerName || `#${selectedOrder.orderNumber}`}</Text><Text style={styles.badge}>{statusLabel(selectedOrder.status)}</Text></View><Text style={styles.muted}>Order #{selectedOrder.orderNumber} · {selectedOrder.type === 'TAKEAWAY' ? 'Takeaway' : 'Dine-in'} · {new Date(selectedOrder.createdAt).toLocaleString('en-IN')}</Text>{selectedOrder.customerPhone ? <Text style={styles.muted}>{selectedOrder.customerPhone}</Text> : null}<Text style={styles.sectionTitle}>Order items</Text>{(selectedOrder.items ?? []).map((item: any) => <View key={item.id} style={styles.line}><Text style={styles.itemName}>{item.nameSnapshot ?? item.name} × {item.quantity}</Text><Text style={styles.itemName}>{money(item.lineTotal)}</Text></View>)}<View style={styles.line}><Text style={styles.itemName}>Total</Text><Text style={styles.itemName}>{money(selectedOrder.total)}</Text></View><View style={styles.line}><Text style={styles.muted}>Paid</Text><Text style={styles.muted}>{money(checkout?.collected ?? selectedOrder.confirmedTotal)}</Text></View><View style={styles.line}><Text style={styles.itemName}>Outstanding</Text><Text style={styles.itemName}>{money(checkout?.outstanding ?? selectedOrder.total)}</Text></View></View>
-        {checkout && Number(checkout.outstanding) > 0 && !['CANCELLED', 'COMPLETED'].includes(selectedOrder.status) ? <View style={styles.card}><Text style={styles.sectionTitle}>Collect payment</Text><Text style={styles.muted}>Record only after checking the actual tender.</Text><View style={styles.tenders}>{(['CASH', 'UPI', 'CARD'] as Tender[]).map((method) => <Pressable key={method} onPress={() => setTender(method)} style={[styles.tender, tender === method && styles.tenderActive]}><Text style={[styles.tenderText, tender === method && styles.tenderTextActive]}>{method}</Text></Pressable>)}</View><Text style={styles.label}>Amount · up to {money(checkout.outstanding)}</Text><TextInput keyboardType="decimal-pad" value={amount} onChangeText={setAmount} style={styles.input}/>{tender === 'CASH' ? <><Text style={styles.label}>Cash received</Text><TextInput keyboardType="decimal-pad" value={cashReceived} onChangeText={setCashReceived} style={styles.input}/></> : <><Text style={styles.label}>{tender} transaction reference</Text><TextInput value={reference} onChangeText={setReference} autoCapitalize="characters" style={styles.input}/></>}<Pressable onPress={() => setVerified((value) => !value)} style={styles.verify}><View style={[styles.check, verified && styles.checkOn]}><Text style={styles.checkMark}>{verified ? '✓' : ''}</Text></View><Text style={styles.verifyText}>I independently verified the actual payment</Text></Pressable><SlideToComplete label="Slide to record payment" disabled={!verified || paying || !amount} loading={paying} onComplete={() => void collectPayment()}/></View> : checkout ? <View style={styles.card}><Text style={styles.sectionTitle}>Payment settled</Text><Text style={styles.muted}>No outstanding balance remains.</Text></View> : null}</> : null}
+        {checkout && Number(checkout.outstanding) > 0 && !['CANCELLED', 'COMPLETED'].includes(selectedOrder.status) ? <View style={styles.card}><Text style={styles.sectionTitle}>Collect payment</Text><Text style={styles.muted}>Record only after checking the actual tender.</Text><View style={styles.tenders}>{(['CASH', 'UPI', 'CARD'] as Tender[]).map((method) => <Pressable key={method} onPress={() => setTender(method)} style={[styles.tender, tender === method && styles.tenderActive]}><Text style={[styles.tenderText, tender === method && styles.tenderTextActive]}>{method}</Text></Pressable>)}</View><Text style={styles.label}>Amount · up to {money(checkout.outstanding)}</Text><TextInput keyboardType="decimal-pad" value={amount} onChangeText={setAmount} style={styles.input}/>{tender === 'CASH' ? <><Text style={styles.label}>Cash received</Text><TextInput keyboardType="decimal-pad" value={cashReceived} onChangeText={setCashReceived} style={styles.input}/></> : <><Text style={styles.label}>{tender} transaction reference</Text><TextInput value={reference} onChangeText={setReference} autoCapitalize="characters" style={styles.input}/></>}<Pressable onPress={() => setVerified((value) => !value)} style={styles.verify}><View style={[styles.check, verified && styles.checkOn]}><Text style={styles.checkMark}>{verified ? '✓' : ''}</Text></View><Text style={styles.verifyText}>I independently verified the actual payment</Text></Pressable><SlideToComplete label={selectedOrder.type === 'DINE_IN' && Number(amount) >= Number(checkout.outstanding) ? 'Collect Payment & Complete' : 'Slide to record payment'} disabled={!verified || paying || !amount} loading={paying} onComplete={() => void collectPayment()}/></View> : checkout ? <View style={styles.card}><Text style={styles.sectionTitle}>Payment settled</Text><Text style={styles.muted}>No outstanding balance remains.</Text></View> : null}
+        {checkout && selectedOrder.type === 'TAKEAWAY' && Number(checkout.outstanding) === 0 && !['COMPLETED', 'CANCELLED'].includes(selectedOrder.status) ? <View style={styles.card}><Text style={styles.sectionTitle}>{selectedOrder.status === 'READY' ? 'Ready for customer handover' : 'Paid · awaiting kitchen handover'}</Text><Text style={styles.muted}>{selectedOrder.status === 'READY' ? 'Confirm handover only after the customer receives the food.' : 'Payment is settled. This visit stays ongoing until the food is ready and handed to the customer.'}</Text>{selectedOrder.status === 'READY' ? <SlideToComplete label="Confirm customer handover" disabled={paying} loading={paying} onComplete={() => void completeTakeawayHandover()}/> : null}</View> : null}
+        </> : null}
       </ScrollView></SafeAreaView>
     </Modal>
   </SafeAreaView>;

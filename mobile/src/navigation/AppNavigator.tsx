@@ -16,18 +16,19 @@ import { ManagerReviewScreen } from '../screens/ManagerReviewScreen';
 import { CashierHomeScreen } from '../screens/CashierHomeScreen';
 import { ChefHomeScreen } from '../screens/ChefHomeScreen';
 import { AdminScreen } from '../screens/AdminScreen';
+import { AdminProcurementScreen } from '../screens/AdminProcurementScreen';
 import { colors } from '../theme/theme';
 
 const Stack = createNativeStackNavigator();
 const Tabs = createBottomTabNavigator();
 
 function TabIcon({ label, focused }: { label: string; focused: boolean }) {
-  const glyph: Record<string,string> = { Home:'⌂', Tasks:'✓', Team:'◎', Operations:'▦', Profile:'◉', Tables:'▦', Orders:'☷', Alerts:'◔', Billing:'₹', Kitchen:'♨', Branches:'◆', Employees:'♙', Finance:'₹', Business:'▣', Management:'◎', More:'⋯', Overview:'⌂' };
+  const glyph: Record<string,string> = { Home:'⌂', Tasks:'✓', Team:'◎', Operations:'▦', Profile:'◉', Tables:'▦', Orders:'☷', Alerts:'◔', Billing:'₹', Kitchen:'♨', Branches:'◆', Employees:'♙', Finance:'₹', Payroll:'₹', Refunds:'↩', Procurement:'▤', Business:'▣', Management:'◎', More:'⋯', Overview:'⌂' };
   return <Text style={{fontSize:20,color:focused?colors.primary:colors.muted}}>{glyph[label] ?? '•'}</Text>;
 }
 
 function tabsForRole(role: string) {
-  if (role === 'ADMIN') return [{name:'Overview',title:'Overview',component:<AdminScreen title="Business overview" mode="Overview"/>},{name:'Branches',title:'Branches',component:<AdminScreen title="Branch management" mode="Branches"/>},{name:'Employees',title:'Employees',component:<AdminScreen title="Employee management" mode="Employees"/>},{name:'Finance',title:'Finance',component:<AdminScreen title="Financial reports" mode="Finance"/>},{name:'More',title:'More',component:<AdminScreen title="Business controls" mode="More"/>}];
+  if (role === 'ADMIN') return [{name:'Overview',title:'Overview',component:<AdminScreen title="Business overview" mode="Overview"/>},{name:'Branches',title:'Branches',component:<AdminScreen title="Branch management" mode="Branches"/>},{name:'Employees',title:'Employees',component:<AdminScreen title="Employee management" mode="Employees"/>},{name:'Finance',title:'Finance',component:<AdminScreen title="Financial reports" mode="Finance"/>},{name:'Payroll',title:'Payroll',component:<AdminScreen title="Payroll management" mode="Payroll"/>},{name:'Refunds',title:'Refunds',component:<AdminScreen title="Refund review" mode="Refunds"/>},{name:'Procurement',title:'Procurement',component:<AdminProcurementScreen/>},{name:'More',title:'More',component:<AdminScreen title="Business controls" mode="More"/>}];
   if (role === 'MANAGER') return [{name:'Home',title:'Home',component:<ManagerHomeScreen/>},{name:'Tasks',title:'Tasks',component:<ManagerTasksScreen/>},{name:'Team',title:'Team',component:<ManagerTeamScreen/>},{name:'Menu',title:'Menu',component:<ManagerMenuScreen/>},{name:'Review',title:'Review',component:<ManagerReviewScreen/>}];
   if (role === 'CASHIER') return [{name:'Home',title:'Home',component:<DashboardScreen/>},{name:'Profile',title:'Profile',component:<RoleScreen title="Profile" mode="Profile"/>}];
   if (role === 'WAITER') return [{name:'Home',title:'Home',component:<DashboardScreen/>},{name:'Profile',title:'Profile',component:<RoleScreen title="Profile" mode="Profile"/>}];

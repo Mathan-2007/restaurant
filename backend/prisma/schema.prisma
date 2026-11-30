@@ -1005,6 +1005,8 @@ model Purchase {
   purchasedById   String
   approvedById    String?
   notes           String?
+  requestKey      String?        @unique @db.VarChar(191)
+  requestFingerprint String?      @db.Char(64)
   items           PurchaseItem[]
   settlements     SupplierSettlement[]
   createdAt       DateTime       @default(now())

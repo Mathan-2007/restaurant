@@ -1,12 +1,12 @@
 # Mobile implementation progress
 
-Last updated: 29 November 2026
+Last updated: 30 November 2026
 
 | Requirement | Status | Evidence |
 |---|---|---|
 | Repository/backend inspection | VERIFIED | Existing backend, Prisma schema, API, migrations and audit docs inspected |
 | Android toolchain | VERIFIED | Node 22.23.2, npm 10.9.8, Java 21, Android SDK 36.1, ADB available |
-| Expo native project | VERIFIED | Expo 58.1.22 / React Native 0.88.1 / TypeScript 6 |
+| Expo native project | VERIFIED | Expo SDK 58 / React Native 0.88.1 / TypeScript 6 |
 | Native Android project | VERIFIED | `mobile/android/` generated with Expo prebuild |
 | Strict mobile typecheck | VERIFIED | `npm run typecheck` passed |
 | Debug APK | VERIFIED | `mobile/android/app/build/outputs/apk/debug/app-debug.apk` built successfully |
@@ -14,11 +14,11 @@ Last updated: 29 November 2026
 | Secure native bearer sessions | IMPLEMENTED | Android SecureStore-backed access/CSRF storage and bearer middleware added |
 | Development native login | IMPLEMENTED | `__DEV__` route `/api/auth/mobile/login`; production route returns unavailable |
 | Shared task dashboard | IMPLEMENTED | Live branch dashboard, previous/ongoing/next/completed task structure and slider foundation |
-| Role navigation | IMPLEMENTED | Separate bottom navigation for five roles |
-| Live API mutations | IN_PROGRESS | Dashboard, tasks, orders, kitchen, inventory and branch endpoints connected selectively |
-| Camera/evidence | IN_PROGRESS | Camera/image modules installed; upload UI remains batch work |
-| Socket.IO sounds | IN_PROGRESS | Client dependency installed; authenticated event integration remains |
-| Emulator runtime | BLOCKED | SDK lacks an installed emulator system image and no physical device is connected |
+| Role navigation | IMPLEMENTED | Operational roles use the shared dashboard architecture; Admin/Manager surfaces remain role-specific |
+| Live API mutations | IN_PROGRESS | Dashboard, tasks, orders, kitchen, inventory, branch and CustomerVisit endpoints are connected selectively |
+| Camera/evidence | IN_PROGRESS | Task evidence capture and upload UI exists; complete role/device and upload security verification remains |
+| Socket.IO sounds | IMPLEMENTED, PARTIALLY VERIFIED | Authenticated branch socket receives order revisions and Cashier payment requests; event delivery is integration-tested. Native Chef audio and Cashier alert are bundled/implemented but only Manager screen has been exercised on-device |
+| Android runtime | VERIFIED PARTIALLY | Latest APK installed on physical Realme; Waiter and Manager dashboards rendered. Cold process relaunch retained Manager session and selected branch. Cashier, Chef and Admin screens and all business mutations remain unverified |
 | iOS | BLOCKED | Kali has no macOS/Xcode build environment |
 | Google production credentials | BLOCKED | Google Cloud OAuth credentials and SHA-1 values are external |
 
@@ -102,3 +102,66 @@ Last updated: 29 November 2026
 - VERIFIED: Applied pending migrations to disposable MySQL `restaurantos_mobile_test` on port 13318 only. Backend suite: 49 passed, 0 skipped. Backend lint/build, frontend lint/build, mobile strict typecheck and Android debug APK build passed.
 - VERIFIED: Installed the debug APK on the connected Android device. Metro was previously bound only to localhost, causing the attached `10.217.91.160:8081` connection failure. Restarting Metro with LAN hosting restored device reachability; the app loaded its bundle and showed the authenticated Waiter dashboard. Screenshot: `artifacts/native/waiter-dashboard-2026-11-29.png`.
 - REMAINING: Separate CustomerVisit entity and workspace; pagination/search/customer grid; full all-role native journeys; full security audit and release readiness. See `docs/FINAL_IMPLEMENTATION_PROGRESS.md` and `docs/NEXT_AGENT_HANDOVER.md`.
+
+## 29 November 2026 CustomerVisit and order revision continuation
+
+- ADDED: Native shared Waiter/Cashier customer grid with ongoing-first ordering, completed/cancelled states, searchable paginated visits and a focused visit workspace.
+- ADDED: Native customer identity, optional seating reference, searchable virtualized menu, quantities/instructions, additional orders, Waiter service/payment request controls and Cashier payment navigation.
+- ADDED: Revision editor in the workspace using item IDs, optimistic order version and required edit reason. New backend authorization permits a Cashier to edit only their own eligible takeaway order; Waiter ownership/type restrictions remain.
+- FIXED: Visit search placeholder color and explicit disabled-task guidance for the New Customer action.
+- DATABASE: Verified pre-migration backup and restore against a disposable database (74 matching table row counts), then applied three additive forward migrations to the working database. `prisma migrate status` reports up to date; automated tests remain isolated on port 13318.
+- VERIFIED: Backend 51 tests passed with no skips, backend lint/build, mobile typecheck, Android debug build, APK installation and device GET `/api/orders/:shopId/visits` HTTP 200.
+
+## 30 November 2026: durable retries and Expo native config
+
+- IMPLEMENTED: Added request-key persistence in SecureStore for create-visit, create-order, order-edit and collect-payment. Identity binds API URL, operation scope, active session, method, path and exact request body; ambiguous failures reuse the saved server idempotency key. Backend order-edit replay is transactionally recorded and covered by integration tests.
+- UPDATED: Expo SDK 58 config uses the `expo-splash-screen` plugin and SDK-compatible `expo-crypto`, `expo-system-ui`, and `react-native-worklets`; regenerated ignored Android native project with prebuild.
+- VERIFIED: `npm run typecheck` and `npx expo-doctor` (20/20); `git diff --check`.
+- VERIFIED: Latest `npm run build:debug` passed; APK at `mobile/android/app/build/outputs/apk/debug/app-debug.apk`, 290,475,427 bytes, SHA-256 `4fda454b8170597d6650604710b93ce8a0f58db336e4a4090183012d6c97a395`.
+- PENDING at that checkpoint: durable operation replay and native create/payment mutation flow. APK install, Manager launch and process restart were later completed read-only as recorded below.
+- VERIFIED: Metro `--localhost` was the original `10.217.91.160:8081` connection failure. LAN-hosted Metro fixed the bundle connection. The older backend process and then missing working-database migration caused separate `Order not found`/500 UI errors; after backend restart and forward migrations, visit list returned 200.
+- REMAINING at this 29 November checkpoint: Native visit/order/payment edits were not executed because the signed-in Waiter had no active order-taking task. No Cashier/Chef/Manager/Admin runtime checks had been performed then; the later Manager check is recorded below.
+
+## 30 November 2026 native Manager runtime check
+
+- VERIFIED: Installed latest debug APK with `adb install -r`, mapped backend with `adb reverse tcp:4000 tcp:4000`, connected manually to the LAN Metro URL from the dev-client launcher, and rendered the Manager dashboard for Restaurant Branch 2.
+- VERIFIED: Force-stopped and relaunched the app. The authenticated Manager session and selected branch were retained; dashboard data loaded again. Screenshot: `artifacts/native/manager-dashboard-2026-11-30.png`.
+- LOGCAT: `Running "main"` appeared. One React Native `onWindowFocusChange` soft exception occurred before context readiness, followed by successful rendering; no fatal exception or JS error was found.
+- DATA SAFETY: This used the real Manager session read-only. No restaurant records were created or changed. Cashier, Chef and Admin native screens and all business mutations remain unverified.
+
+## 30 November 2026: Cashier notification and task timing
+
+- IMPLEMENTED: Cashier listens for `payment.requested`, de-duplicates events, displays a native alert and refreshes orders/visits. Socket integration test verifies delivery to an authorized Cashier session.
+- FIXED: Cashier/Chef checklists and camera evidence controls are available from task start; only completion remains behind the final-five-minute server/client gate. Photo evidence API now rejects uploads outside the assignment time window.
+- VERIFIED: Backend suite 51/51 (0 skipped), backend lint, mobile typecheck, Android debug build and Expo Android export all pass. Export contains the updated application bundle and `kitchen-revision.wav`.
+- PENDING: Physical notification, alert sound and task timing UI verification. SecureStore process restart/replay and native payment/handover workflows also remain device-unverified.
+
+## 30 November 2026 shared operational schedule
+
+- IMPLEMENTED: Added reusable `OperationalTaskSchedule` for Waiter, Cashier and Chef; cards are a single horizontal `FlatList` row with completed/ongoing/future/overdue state colors and active-task auto-scroll.
+- IMPLEMENTED: `tasksForBranchDay` uses the branch IANA timezone, includes overnight tasks on each local date they overlap, and excludes intervals ending exactly at local midnight. `taskTiming` uses the current employee's membership state for completion colors.
+- IMPLEMENTED: `useLiveClock` refreshes current time on a 30-second cadence and on app foreground resume; resume also reloads branch task data to catch schedule changes/date rollover.
+- FIXED: Task evidence and completion now both treat `scheduledEnd` as exclusive, matching the schedule's overdue state and preventing an action at/after the exact deadline.
+- VERIFIED: Pure TypeScript date/status boundary check passed; backend suite 51/51 and lint passed; mobile typecheck, Android export (1,493 modules) and debug build passed. No new database change.
+- PENDING: On-device rendering/auto-scroll validation using Waiter, Cashier and Chef accounts; collaborative task completion and audited manager reopen/extension remain incomplete.
+
+## 30 November 2026 Manager task checklist and branch dates
+
+- IMPLEMENTED: Manager task editor now adds/removes checklist entries and independently toggles Required/Optional. Assignment create/edit, template save and template selection preserve the same per-item flag.
+- FIXED: Manager overview and task assignment screens initialize dates using the branch timezone and include overnight assignments that overlap the selected local day. Manager Home's shift-range query ends at the next branch-local midnight.
+- VERIFIED: Disposable backend workflow test creates an assignment with an optional checklist item and confirms the stored flag; existing tests cover optional checklist templates. Backend suite 51/51 and lint, mobile typecheck, Android export and debug build passed. No Manager form mutation or real-account task change was performed on device.
+- PENDING: Open the Manager task editor with a disposable test account and verify optional item persistence, branch-day filtering and overnight cards on-device.
+
+## 30 November 2026: Admin procurement retry safety
+
+- IMPLEMENTED: Purchase creation now requires a persisted server idempotency key and body fingerprint. Exact same-actor retry replays the original purchase; changed-body reuse conflicts. Native and web forms keep stable keys across retry attempts.
+- MIGRATION: Applied `20261130200000_purchase_create_idempotency` after backup and disposable restore verification. Post-migration all 74 business-table row counts match (3,722 rows); migration ledger now contains 25 entries.
+- VERIFIED: Backend integration suite 51/51 (0 skipped), backend lint/build, frontend lint/build, mobile typecheck, Expo export and Android debug build pass. Fresh APK installed successfully.
+- DEVICE: Metro error was a stale USB-tether IP (`10.217.91.160`); current host IP is `10.128.182.28`. Restarting Metro and opening the current URL successfully bundled the app. Device is at login; no isolated role credentials were available, so no role/business workflow was touched.
+- PENDING: Verify Admin Procurement retry and other role workflows using disposable test accounts; continue remaining Admin/security/release criteria.
+## 30 November 2026: Manager overdue task reopen
+
+- IMPLEMENTED: Added a branch-scoped Manager reopen action for expired incomplete tasks. It requires a future extended deadline and reason, preserves prior completed members, resumes task status, writes a before/after audit record and publishes `task.updated`.
+- IMPLEMENTED: Manager task details now expose the branch-local deadline/reason form. Normal status uses live time with 30-second and app-resume refresh; manual time preview is opt-in.
+- VERIFIED: Disposable MySQL suite is 52/52 (0 skipped); regression test covers deadline lock, reopen, audit data, duplicate reopen and cross-branch denial. Backend lint/build, mobile typecheck and Expo export pass. Android debug build also passes; no native module changes.
+- PENDING: Open this workflow on a disposable Manager account; test-account credentials are unavailable in the current device session.

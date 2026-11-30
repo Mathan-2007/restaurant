@@ -6,7 +6,7 @@ import { permissionActions, permissionModules, requireAuth, requireRole } from '
 import { ApiError, ok } from '../../utils/api.js';
 import { randomUUID } from 'node:crypto';
 import { Decimal } from 'decimal.js';
-import { collectedStatuses, money, stockQuantity } from '../../utils/finance.js';
+import { collectedStatuses, fingerprint, money, requestKey, stockQuantity } from '../../utils/finance.js';
 import { Prisma } from '@prisma/client';
 import { assignedShopIds, replaceUserShops, safeUserFields, validateUserShops } from '../../utils/user.js';
 import { isSecretField, sanitizeAuditValue } from '../../utils/audit.js';
@@ -27,6 +27,10 @@ adminRouter.use(requireAuth, requireRole('ADMIN'));
 adminRouter.use(adminAccountingRouter, auditRouter, explorerRouter);
 
 const audit = (req: any, shopId: string | null, action: string, module: string, resourceType: string, resourceId: string, beforeJson?: unknown, afterJson?: unknown, reason?: string, tx: Prisma.TransactionClient = prisma) => tx.auditLog.create({ data: { shopId, actorId: req.auth?.userId, action, module, resourceType, resourceId, requestId: String(req.headers['x-request-id']), ipAddress: req.ip, userAgent: req.get('user-agent')?.slice(0, 500), reason, beforeJson: sanitizeAuditValue(beforeJson), afterJson: sanitizeAuditValue(afterJson) } });
+const publicPurchase = <T extends { requestKey?: string | null; requestFingerprint?: string | null }>(purchase: T) => {
+  const { requestKey: _requestKey, requestFingerprint: _requestFingerprint, ...value } = purchase;
+  return value;
+};
 
 adminRouter.get('/dashboard', async (req, res, next) => {
   try {
@@ -362,9 +366,16 @@ const purchaseSchema = z.object({ shopId: z.string().min(1), supplierId: z.strin
 adminRouter.post('/purchases', async (req, res, next) => {
   try {
     const input = purchaseSchema.parse(req.body);
+    const key = requestKey(req.headers['idempotency-key']);
+    const requestFingerprint = fingerprint(input);
     if (input.paymentStatus === 'PARTIAL') throw new ApiError(400, 'Record partial payments after purchase approval', 'PURCHASE_PARTIAL_NEEDS_SETTLEMENT');
     if (!await prisma.shop.findUnique({ where: { id: input.shopId } })) throw new ApiError(404, 'Branch not found', 'BRANCH_NOT_FOUND');
-    const result = await prisma.$transaction(async (tx) => {
+    const createResult = async () => prisma.$transaction(async (tx) => {
+      const existing = await tx.purchase.findUnique({ where: { requestKey: key }, include: { items: true } });
+      if (existing) {
+        if (existing.purchasedById !== req.auth!.userId || existing.requestFingerprint !== requestFingerprint) throw new ApiError(409, 'This purchase idempotency key was already used for another request', 'IDEMPOTENCY_CONFLICT');
+        return { purchase: existing, created: false };
+      }
       await tx.$queryRaw`SELECT id FROM Supplier WHERE id = ${input.supplierId} FOR UPDATE`;
       if (!await tx.supplier.count({ where: { id: input.supplierId, active: true } })) throw new ApiError(404, 'Active supplier not found', 'SUPPLIER_NOT_FOUND');
       if (input.supplierInvoice && await tx.purchase.count({ where: { shopId: input.shopId, supplierId: input.supplierId, supplierInvoice: input.supplierInvoice, status: { notIn: ['REJECTED', 'CANCELLED'] } } })) {
@@ -380,11 +391,23 @@ adminRouter.post('/purchases', async (req, res, next) => {
       const subtotal = lines.reduce((sum, item) => sum.plus(item.lineTotal), new Prisma.Decimal(0));
       const total = subtotal.minus(input.discount).plus(input.tax).plus(input.transportCost);
       if (new Prisma.Decimal(input.discount).gt(subtotal) || subtotal.gte('10000000000') || total.gte('10000000000')) throw new ApiError(400, 'Purchase figures are outside the supported range', 'INVALID_PURCHASE_TOTAL');
-      const purchase = await tx.purchase.create({ data: { ...input, purchaseNumber: `PUR-${randomUUID().toUpperCase()}`, subtotal, total, status: 'PENDING', purchasedById: req.auth!.userId, items: { create: lines } } });
+      const purchase = await tx.purchase.create({ data: { ...input, purchaseNumber: `PUR-${randomUUID().toUpperCase()}`, subtotal, total, status: 'PENDING', purchasedById: req.auth!.userId, requestKey: key, requestFingerprint, items: { create: lines } }, include: { items: true } });
       await audit(req, input.shopId, 'PURCHASE_CREATED', 'PROCUREMENT', 'purchase', purchase.id, undefined, { purchaseNumber: purchase.purchaseNumber, total: purchase.total.toString() }, undefined, tx);
-      return purchase;
+      return { purchase, created: true };
     });
-    ok(res, result, 201);
+    try {
+      const result = await createResult();
+      ok(res, publicPurchase(result.purchase), result.created ? 201 : 200);
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        const existing = await prisma.purchase.findUnique({ where: { requestKey: key }, include: { items: true } });
+        if (existing) {
+          if (existing.purchasedById !== req.auth!.userId || existing.requestFingerprint !== requestFingerprint) throw new ApiError(409, 'This purchase idempotency key was already used for another request', 'IDEMPOTENCY_CONFLICT');
+          return ok(res, publicPurchase(existing), 200);
+        }
+      }
+      throw error;
+    }
   } catch (error) { next(error); }
 });
 
@@ -402,7 +425,7 @@ adminRouter.post('/purchases/:purchaseId/approve', async (req, res, next) => {
       await audit(req, purchase.shopId, 'PURCHASE_APPROVED', 'PROCUREMENT', 'purchase', purchase.id, purchase, { status: 'APPROVED' }, input.reason, tx);
       return value;
     });
-    ok(res, approved);
+    ok(res, publicPurchase(approved));
   } catch (error) { next(error); }
 });
 
@@ -418,7 +441,7 @@ adminRouter.post('/purchases/:purchaseId/reject', async (req, res, next) => {
       await audit(req, purchase.shopId, 'PURCHASE_REJECTED', 'PROCUREMENT', 'purchase', purchase.id, purchase, { status: 'REJECTED' }, input.reason, tx);
       return tx.purchase.findUniqueOrThrow({ where: { id: purchase.id } });
     });
-    ok(res, updated);
+    ok(res, publicPurchase(updated));
   } catch (error) { next(error); }
 });
 
@@ -463,7 +486,10 @@ adminRouter.get('/expenses', async (req, res, next) => {
     const take = Math.min(100, Math.max(1, Number(req.query.limit || 20)));
     const branchId = typeof req.query.branchId === 'string' ? req.query.branchId : undefined;
     const category = typeof req.query.category === 'string' ? req.query.category : undefined;
-    const where: any = { ...(branchId ? { shopId: branchId } : {}), ...(category ? { category } : {}) };
+    const start = typeof req.query.start === 'string' ? new Date(req.query.start) : undefined;
+    const end = typeof req.query.end === 'string' ? new Date(req.query.end) : undefined;
+    if ((start && !Number.isFinite(start.getTime())) || (end && !Number.isFinite(end.getTime())) || (start && end && start > end)) throw new ApiError(400, 'Enter a valid expense date range', 'INVALID_DATE_RANGE');
+    const where: any = { ...(branchId ? { shopId: branchId } : {}), ...(category ? { category } : {}), ...((start || end) ? { expenseDate: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {}) };
     const [items, total] = await Promise.all([prisma.expense.findMany({ where, orderBy: [{ expenseDate: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * take, take }), prisma.expense.count({ where })]);
     ok(res, { items, pagination: { page, limit: take, total, pages: Math.ceil(total / take) } });
   } catch (error) { next(error); }
@@ -477,7 +503,7 @@ adminRouter.get('/purchases', async (req, res, next) => {
     const take = Math.min(100, Math.max(1, Number(req.query.limit || 20)));
     const where: any = { ...(branchId ? { shopId: branchId } : {}), ...(status ? { status } : {}) };
     const [items, total] = await Promise.all([prisma.purchase.findMany({ where, include: { supplier: true, items: true, settlements: { select: { id: true, amount: true, recordedAt: true, method: true } } }, orderBy: [{ purchaseDate: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * take, take }), prisma.purchase.count({ where })]);
-    ok(res, { items, pagination: { page, limit: take, total, pages: Math.ceil(total / take) } });
+    ok(res, { items: items.map(publicPurchase), pagination: { page, limit: take, total, pages: Math.ceil(total / take) } });
   } catch (error) { next(error); }
 });
 
@@ -549,8 +575,15 @@ adminRouter.get('/payroll', async (req, res, next) => {
   try {
     const branchId = typeof req.query.branchId === 'string' ? req.query.branchId : undefined;
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-    const [items, total] = await Promise.all([prisma.payroll.findMany({ where: { ...(branchId ? { shopId: branchId } : {}), ...(status ? { status } : {}) }, orderBy: { periodStart: 'desc' }, take: 100 }), prisma.payroll.count({ where: { ...(branchId ? { shopId: branchId } : {}), ...(status ? { status } : {}) } })]);
-    ok(res, { items, total });
+    const where = { ...(branchId ? { shopId: branchId } : {}), ...(status ? { status } : {}) };
+    const [items, total] = await Promise.all([prisma.payroll.findMany({ where, orderBy: { periodStart: 'desc' }, take: 100 }), prisma.payroll.count({ where })]);
+    const [users, shops] = await Promise.all([
+      prisma.user.findMany({ where: { id: { in: [...new Set(items.map((item) => item.userId))] } }, select: { id: true, fullName: true } }),
+      prisma.shop.findMany({ where: { id: { in: [...new Set(items.map((item) => item.shopId))] } }, select: { id: true, name: true } }),
+    ]);
+    const userById = new Map(users.map((item) => [item.id, item]));
+    const shopById = new Map(shops.map((item) => [item.id, item]));
+    ok(res, { items: items.map((item) => ({ ...item, user: userById.get(item.userId) ?? null, shop: shopById.get(item.shopId) ?? null })), total });
   } catch (error) { next(error); }
 });
 

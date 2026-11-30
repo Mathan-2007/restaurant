@@ -1,18 +1,27 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
+import { useAudioPlayer } from 'expo-audio';
 import { apiRequest, apiUpload } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
 import { SlideToComplete } from '../components/SlideToComplete';
 import { colors, radius, spacing } from '../theme/theme';
 import { connectShopSocket, disconnectShopSocket } from '../services/socket';
+import { OperationalTaskSchedule } from '../components/OperationalTaskSchedule';
+import { useLiveClock } from '../hooks/useLiveClock';
+import { tasksForBranchDay } from '../utils/operationalSchedule';
 
 const statusTitle = (value: string) => value.replaceAll('_', ' ').toLowerCase().replace(/\b\w/g, (letter) => letter.toUpperCase());
 const quantity = (value: string) => /^\d{1,9}(\.\d{1,3})?$/.test(value);
 
 export function ChefHomeScreen() {
   const { user, selectedShopId, logout } = useAuthStore();
+  const revisionPlayer = useAudioPlayer(require('../../assets/kitchen-revision.wav'));
+  const revisionPlayerRef = useRef(revisionPlayer);
+  const handledRevisionEvents = useRef(new Set<string>());
+  revisionPlayerRef.current = revisionPlayer;
+  useEffect(() => { revisionPlayer.volume = 0.65; }, [revisionPlayer]);
   const [tasks, setTasks] = useState<any[]>([]);
   const [tickets, setTickets] = useState<any[]>([]);
   const [menu, setMenu] = useState<any[]>([]);
@@ -25,7 +34,7 @@ export function ChefHomeScreen() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [clockNow, setClockNow] = useState(() => new Date());
+  const clockNow = useLiveClock(30_000, () => { void load(); });
   const [prepItemId, setPrepItemId] = useState('');
   const [prepPlanned, setPrepPlanned] = useState('');
   const [prepActual, setPrepActual] = useState('');
@@ -58,11 +67,20 @@ export function ChefHomeScreen() {
   }, [selectedShopId]);
 
   useEffect(() => { setLoading(true); void load(); }, [load]);
-  useEffect(() => { const timer = setInterval(() => setClockNow(new Date()), 30_000); return () => clearInterval(timer); }, []);
   useEffect(() => {
     if (!selectedShopId) return;
     let unsubscribe = () => {};
-    void connectShopSocket(selectedShopId, () => { void load(); }).then((cleanup) => { unsubscribe = cleanup; });
+    void connectShopSocket(selectedShopId, (eventName, eventId) => {
+      if (eventName === 'order.revised' && (!eventId || !handledRevisionEvents.current.has(eventId))) {
+        if (eventId) {
+          handledRevisionEvents.current.add(eventId);
+          if (handledRevisionEvents.current.size > 256) handledRevisionEvents.current.delete(handledRevisionEvents.current.values().next().value!);
+        }
+        setNotice('Order changed · review and acknowledge the latest kitchen ticket');
+        void revisionPlayerRef.current.seekTo(0).then(() => revisionPlayerRef.current.play()).catch(() => {});
+      }
+      void load();
+    }).then((cleanup) => { unsubscribe = cleanup; });
     return () => { unsubscribe(); disconnectShopSocket(); };
   }, [selectedShopId, load]);
 
@@ -70,11 +88,12 @@ export function ChefHomeScreen() {
   const menuAvailable = menu.filter((item) => item.active);
   const branch = [...(user?.employeeShops ?? []), ...(user?.managerShops ?? [])].find((shop) => shop.id === selectedShopId);
   const timezone = settings?.timezone ?? 'Asia/Kolkata';
+  const scheduleTasks = useMemo(() => tasksForBranchDay(tasks, timezone, clockNow), [tasks, timezone, clockNow]);
   const time = (value: string | Date) => new Intl.DateTimeFormat('en-IN', { timeZone: timezone, hour: '2-digit', minute: '2-digit' }).format(new Date(value));
-  const currentTask = sortedTasks.find((task) => !['COMPLETED', 'CANCELLED'].includes(task.status) && new Date(task.scheduledStart).getTime() <= clockNow.getTime() && new Date(task.scheduledEnd).getTime() >= clockNow.getTime()) ?? null;
+  const currentTask = sortedTasks.find((task) => !['COMPLETED', 'CANCELLED'].includes(task.status) && new Date(task.scheduledStart).getTime() <= clockNow.getTime() && new Date(task.scheduledEnd).getTime() > clockNow.getTime()) ?? null;
   const nextTask = sortedTasks.find((task) => task.status === 'SCHEDULED' && new Date(task.scheduledStart).getTime() > clockNow.getTime()) ?? null;
   const taskUnlock = currentTask ? Math.max(new Date(currentTask.scheduledStart).getTime(), new Date(currentTask.scheduledEnd).getTime() - 5 * 60_000) : Infinity;
-  const taskLocked = clockNow.getTime() < taskUnlock;
+  const completionLocked = clockNow.getTime() < taskUnlock;
   const requiredChecksDone = currentTask?.checklists?.every((item: any) => !item.isRequired || taskChecks.includes(item.id) || item.responses?.some((response: any) => response.userId === user?.id && response.completed)) ?? true;
   const ownPhotoCount = currentTask?.photoEvidence?.filter((photo: any) => photo.userId === user?.id).length ?? 0;
   const activeTickets = tickets.filter((ticket) => ['NEW', 'EDITED', 'ACCEPTED', 'PREPARING', 'PARTIALLY_READY', 'READY'].includes(ticket.status));
@@ -162,26 +181,17 @@ export function ChefHomeScreen() {
       {error ? <Text style={styles.error}>{error}</Text> : null}
       {notice ? <Pressable onPress={() => setNotice(null)} style={styles.notice}><Text style={styles.noticeText}>{notice}  ·  Dismiss</Text></Pressable> : null}
 
-      <View style={styles.row}><Text style={styles.sectionTitle}>Today’s schedule</Text><Text style={styles.muted}>Manager assigned</Text></View>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.schedule}>
-        {sortedTasks.map((task) => {
-          const done = task.status === 'COMPLETED';
-          const active = task.id === currentTask?.id;
-          const upcoming = new Date(task.scheduledStart).getTime() > clockNow.getTime() && task.status === 'SCHEDULED';
-          return <View key={task.id} style={[styles.taskTile, done && styles.taskDone, active && styles.taskActive, upcoming && styles.taskUpcoming]}><Text style={styles.taskTime}>{time(task.scheduledStart)} – {time(task.scheduledEnd)}</Text><Text style={styles.taskName}>{task.title}</Text><Text style={styles.taskState}>{done ? '✓ Completed' : active ? '◷ Ongoing' : upcoming ? '🔒 Locked' : statusTitle(task.status)}</Text></View>;
-        })}
-        {!sortedTasks.length ? <Text style={styles.muted}>No tasks assigned for today.</Text> : null}
-      </ScrollView>
+      <OperationalTaskSchedule tasks={scheduleTasks} timeZone={timezone} now={clockNow} userId={user?.id} note="Manager assigned"/>
 
       <View style={styles.card}><View style={styles.row}><Text style={styles.sectionTitle}>Current task</Text><Text style={styles.muted}>Assigned by manager</Text></View>
         {currentTask ? <><Text style={styles.taskNameLarge}>{currentTask.title}</Text><Text style={styles.muted}>{time(currentTask.scheduledStart)} – {time(currentTask.scheduledEnd)}</Text>{currentTask.description ? <Text style={styles.bodyText}>{currentTask.description}</Text> : null}
           {(currentTask.checklists ?? []).map((item: any) => {
             const checked = taskChecks.includes(item.id) || item.responses?.some((response: any) => response.userId === user?.id && response.completed);
-            return <Pressable key={item.id} disabled={taskLocked || currentTask.status === 'COMPLETED' || item.responses?.some((response: any) => response.userId === user?.id && response.completed)} onPress={() => setTaskChecks((ids) => ids.includes(item.id) ? ids.filter((id) => id !== item.id) : [...ids, item.id])} style={styles.checkRow}><View style={[styles.check, checked && styles.checkDone]}><Text style={styles.checkMark}>{checked ? '✓' : ''}</Text></View><Text style={styles.bodyText}>{item.label}{item.isRequired ? ' *' : ''}</Text></Pressable>;
+            return <Pressable key={item.id} disabled={currentTask.status === 'COMPLETED' || item.responses?.some((response: any) => response.userId === user?.id && response.completed)} onPress={() => setTaskChecks((ids) => ids.includes(item.id) ? ids.filter((id) => id !== item.id) : [...ids, item.id])} style={styles.checkRow}><View style={[styles.check, checked && styles.checkDone]}><Text style={styles.checkMark}>{checked ? '✓' : ''}</Text></View><Text style={styles.bodyText}>{item.label}{item.isRequired ? ' *' : ''}</Text></Pressable>;
           })}
-          {currentTask.photoRequired || currentTask.photoAllowed ? <Pressable disabled={evidenceBusy || taskLocked} onPress={() => void captureEvidence()} style={styles.evidence}><Text style={styles.evidenceText}>{evidenceBusy ? 'Uploading evidence…' : `${currentTask.photoRequired ? 'Required' : 'Optional'} photo evidence · ${ownPhotoCount}${currentTask.photoRequired ? `/${currentTask.requiredPhotoCount ?? 1}` : ''}`}</Text></Pressable> : null}
-          {taskLocked ? <Text style={styles.muted}>Task completion unlocks in the final five minutes.</Text> : null}
-          <SlideToComplete label="Slide to complete task" disabled={taskLocked || !requiredChecksDone || (currentTask.photoRequired && ownPhotoCount < Math.max(1, currentTask.requiredPhotoCount ?? 1)) || busy} loading={busy} onComplete={() => void completeTask()}/>
+          {currentTask.photoRequired || currentTask.photoAllowed ? <Pressable disabled={evidenceBusy} onPress={() => void captureEvidence()} style={styles.evidence}><Text style={styles.evidenceText}>{evidenceBusy ? 'Uploading evidence…' : `${currentTask.photoRequired ? 'Required' : 'Optional'} photo evidence · ${ownPhotoCount}${currentTask.photoRequired ? `/${currentTask.requiredPhotoCount ?? 1}` : ''}`}</Text></Pressable> : null}
+          {completionLocked ? <Text style={styles.muted}>Task completion unlocks in the final five minutes.</Text> : null}
+          <SlideToComplete label="Slide to complete task" disabled={completionLocked || !requiredChecksDone || (currentTask.photoRequired && ownPhotoCount < Math.max(1, currentTask.requiredPhotoCount ?? 1)) || busy} loading={busy} onComplete={() => void completeTask()}/>
         </> : <Text style={styles.muted}>No scheduled task is active now.</Text>}
       </View>
       {nextTask ? <View style={styles.upcoming}><Text style={styles.sectionTitle}>Next task · {nextTask.title}</Text><Text style={styles.muted}>{time(nextTask.scheduledStart)} – {time(nextTask.scheduledEnd)} · Locked until scheduled</Text></View> : null}

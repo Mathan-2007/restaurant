@@ -128,6 +128,7 @@ function RecordsPage({ kind }: { kind: 'Purchases' | 'Expenses' }) {
   const [page, setPage] = useState(1)
   const [lines, setLines] = useState<(PurchaseLine & { key: string })[]>([{ ...blankLine, key: crypto.randomUUID() }])
   const [formKey, setFormKey] = useState(0)
+  const purchaseRequestKey = useRef<{ serialized: string; key: string } | null>(null)
   const [balancePage, setBalancePage] = useState(1)
   const branches = useQuery({ queryKey: ['admin-branch-options'], queryFn: () => apiClient<List<Branch>>('/api/admin/branches?limit=100') })
   const suppliers = useQuery({ queryKey: ['suppliers', 'purchase-options'], enabled: isPurchase, queryFn: () => apiClient<List<Supplier>>('/api/admin/suppliers?limit=100') })
@@ -141,12 +142,16 @@ function RecordsPage({ kind }: { kind: 'Purchases' | 'Expenses' }) {
   const create = useMutation({ mutationFn: (form: FormData) => {
     const data = { shopId: formBranch || undefined, paymentStatus: stringValue(form, 'paymentStatus') }
     const date = new Date(`${stringValue(form, 'date')}T00:00:00`).toISOString()
-    return post(`/api/admin/${endpoint}`, isPurchase ? {
+    const payload = isPurchase ? {
       ...data, supplierId: stringValue(form, 'supplierId'), purchaseDate: date, supplierInvoice: stringValue(form, 'supplierInvoice') || undefined,
       discount: stringValue(form, 'discount'), tax: stringValue(form, 'tax'), transportCost: stringValue(form, 'transportCost'),
       items: lines.map(({ key: _key, inventoryItemId, ...line }) => ({ ...line, inventoryItemId: inventoryItemId || undefined })),
-    } : { ...data, expenseDate: date, category: stringValue(form, 'category'), amount: stringValue(form, 'amount'), vendorName: stringValue(form, 'vendorName') || undefined })
-  }, onSuccess: async () => { setLines([{ ...blankLine, key: crypto.randomUUID() }]); setFormKey((value) => value + 1); await refresh() } })
+    } : { ...data, expenseDate: date, category: stringValue(form, 'category'), amount: stringValue(form, 'amount'), vendorName: stringValue(form, 'vendorName') || undefined }
+    if (!isPurchase) return post(`/api/admin/${endpoint}`, payload)
+    const serialized = JSON.stringify(payload)
+    if (purchaseRequestKey.current?.serialized !== serialized) purchaseRequestKey.current = { serialized, key: crypto.randomUUID() }
+    return post(`/api/admin/${endpoint}`, payload, purchaseRequestKey.current.key)
+  }, onSuccess: async () => { purchaseRequestKey.current = null; setLines([{ ...blankLine, key: crypto.randomUUID() }]); setFormKey((value) => value + 1); await refresh() } })
   const review = useMutation({
     mutationFn: ({ id, action, reason }: { id: string; action: string; reason: string }) => post(`/api/admin/${endpoint}/${id}/${action}`, { reason }),
     onSuccess: refresh,

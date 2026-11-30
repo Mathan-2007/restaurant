@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuthStore } from '../stores/authStore';
 import * as ImagePicker from 'expo-image-picker';
@@ -9,6 +9,9 @@ import { colors, radius, spacing } from '../theme/theme';
 import { connectShopSocket, disconnectShopSocket } from '../services/socket';
 import { CustomerVisitsPanel } from '../components/CustomerVisitsPanel';
 import type { VisitOrder } from '../components/OrderTakingInterface';
+import { OperationalTaskSchedule } from '../components/OperationalTaskSchedule';
+import { useLiveClock } from '../hooks/useLiveClock';
+import { taskTiming, tasksForBranchDay } from '../utils/operationalSchedule';
 
 export function DashboardScreen() {
   const { user, selectedShopId, setSelectedShop, logout } = useAuthStore();
@@ -25,9 +28,8 @@ export function DashboardScreen() {
   const [servicingOrder, setServicingOrder] = useState<VisitOrder | null>(null);
   const [orderActionBusy, setOrderActionBusy] = useState(false);
   const [visitRefreshVersion, setVisitRefreshVersion] = useState(0);
-  const [clockNow, setClockNow] = useState(() => new Date());
+  const clockNow = useLiveClock(30_000, () => { void load(); });
   const seenEventIds = useRef(new Set<string>());
-  const scheduleListRef = useRef<FlatList>(null);
   const loadSequence = useRef(0);
 
   async function load() {
@@ -59,27 +61,12 @@ export function DashboardScreen() {
     void load();
   }, [selectedShopId]);
   useEffect(() => {
-    const timer = setInterval(() => setClockNow(new Date()), 30_000);
-    return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
     if (loading || !tasks.length) return;
-    const sorted = [...tasks].sort((a, b) => new Date(a.scheduledStart).getTime() - new Date(b.scheduledStart).getTime());
-    const nowMs = Date.now();
-    const activeIndex = sorted.findIndex((task) => {
-      if (task.status === 'COMPLETED' || task.status === 'CANCELLED') return false;
-      if (task.status === 'OVERDUE') return true;
-      const start = new Date(task.scheduledStart).getTime();
-      const end = new Date(task.scheduledEnd).getTime();
-      return (start <= nowMs && end >= nowMs) || ['IN_PROGRESS','AVAILABLE','AWAITING_APPROVAL','AWAITING_EVIDENCE'].includes(task.status);
-    });
-    if (activeIndex >= 0) {
-      scheduleListRef.current?.scrollToIndex({ index: activeIndex, animated: true, viewPosition: 0.5 });
-      const activeTask = sorted[activeIndex];
-      setSelectedTaskId((id) => id && tasks.some((task) => task.id === id) ? id : activeTask.id);
-    }
-  }, [tasks, loading]);
+    const zone = shopSettings?.timezone ?? 'Asia/Kolkata';
+    const todayTasks = tasksForBranchDay(tasks, zone, clockNow);
+    const activeTask = todayTasks.find((task) => taskTiming(task, user?.id, clockNow) === 'ONGOING');
+    setSelectedTaskId((id) => id && todayTasks.some((task) => task.id === id) ? id : activeTask?.id ?? null);
+  }, [tasks, loading, shopSettings?.timezone, clockNow, user?.id]);
 
   useEffect(() => {
     if (!selectedShopId) return;
@@ -157,17 +144,13 @@ export function DashboardScreen() {
   if (loading) return <SafeAreaView style={styles.center}><ActivityIndicator size="large" color={colors.primary}/><Text style={styles.loadingText}>Loading today’s work…</Text></SafeAreaView>;
 
   const now = clockNow;
-  const scheduleTasks = [...tasks].sort((a, b) => new Date(a.scheduledStart).getTime() - new Date(b.scheduledStart).getTime());
-  const completed = tasks.filter((task) => task.status === 'COMPLETED').length;
-  const ongoing = scheduleTasks.filter((task) => {
-    const active = ['IN_PROGRESS', 'AVAILABLE', 'AWAITING_APPROVAL', 'AWAITING_EVIDENCE'].includes(task.status);
-    const started = task.status === 'SCHEDULED' && new Date(task.scheduledStart).getTime() <= now.getTime() && new Date(task.scheduledEnd).getTime() >= now.getTime();
-    return active || started;
-  });
-  const currentTask = scheduleTasks.find((task) => task.id === selectedTaskId) ?? ongoing[0] ?? null;
-  const nextTask = scheduleTasks.find((task) => task.status === 'SCHEDULED' && new Date(task.scheduledStart).getTime() > now.getTime()) ?? null;
   const branchName = [...(user?.managerShops ?? []), ...(user?.employeeShops ?? [])].find((shop) => shop.id === selectedShopId)?.name;
   const branchTimeZone = shopSettings?.timezone ?? 'Asia/Kolkata';
+  const scheduleTasks = tasksForBranchDay(tasks, branchTimeZone, now);
+  const completed = scheduleTasks.filter((task) => taskTiming(task, user?.id, now) === 'COMPLETED').length;
+  const ongoing = scheduleTasks.filter((task) => taskTiming(task, user?.id, now) === 'ONGOING');
+  const currentTask = scheduleTasks.find((task) => task.id === selectedTaskId) ?? ongoing[0] ?? null;
+  const nextTask = scheduleTasks.find((task) => taskTiming(task, user?.id, now) === 'FUTURE') ?? null;
   const formatTime = (value: string | Date) => new Intl.DateTimeFormat('en-IN', { timeZone: branchTimeZone, hour: '2-digit', minute: '2-digit' }).format(new Date(value));
   const formatDate = (value: Date) => new Intl.DateTimeFormat('en-IN', { timeZone: branchTimeZone, weekday: 'short', day: 'numeric', month: 'short' }).format(value);
 
@@ -189,19 +172,7 @@ export function DashboardScreen() {
 
       {error ? <View style={styles.error}><Text style={styles.errorText}>{error}</Text></View> : null}
 
-      <View style={styles.scheduleSection}><Text style={styles.sectionTitle}>Today’s schedule</Text><FlatList ref={scheduleListRef} data={scheduleTasks} horizontal showsHorizontalScrollIndicator={false} keyExtractor={(task) => task.id} getItemLayout={(_, index) => ({ length: 168, offset: 168 * index, index })} onScrollToIndexFailed={(info) => scheduleListRef.current?.scrollToOffset({ offset: info.averageItemLength * info.index, animated: true })} contentContainerStyle={styles.scheduleList} renderItem={({ item: task }) => {
-        const start = new Date(task.scheduledStart).getTime();
-        const end = new Date(task.scheduledEnd).getTime();
-        const completedTask = task.status === 'COMPLETED';
-        const overdueTask = task.status === 'OVERDUE' || (!completedTask && task.status !== 'CANCELLED' && end < now.getTime());
-        const upcomingTask = start > now.getTime() && task.status === 'SCHEDULED';
-        const tone = completedTask ? colors.green : overdueTask ? colors.red : upcomingTask ? '#9A9A9A' : '#C87818';
-        const soft = completedTask ? colors.greenSoft : overdueTask ? colors.redSoft : upcomingTask ? '#F1F1F1' : colors.primarySoft;
-        const label = completedTask ? 'Completed' : overdueTask ? 'Overdue' : upcomingTask ? 'Upcoming' : 'Ongoing';
-        const icon = completedTask ? '✓' : overdueTask ? '!' : upcomingTask ? '🔒' : '◉';
-        return <Pressable onPress={() => setSelectedTaskId(task.id)} style={[styles.scheduleCard, { borderColor: selectedTaskId === task.id ? tone : colors.line, backgroundColor: soft }]} accessibilityRole="button" accessibilityLabel={`${task.title}, ${label}`} accessibilityState={{selected:selectedTaskId===task.id}}><View style={styles.scheduleCardTop}><Text style={[styles.scheduleIcon, { color: tone }]}>{icon}</Text><Text style={[styles.scheduleStatus, { color: tone }]}>{label}</Text></View><Text numberOfLines={2} style={styles.scheduleName}>{task.title}</Text><Text style={styles.scheduleTime}>{formatTime(task.scheduledStart)} – {formatTime(task.scheduledEnd)}</Text></Pressable>;
-      }}/>
-      </View>
+      <OperationalTaskSchedule tasks={tasks} timeZone={branchTimeZone} now={now} userId={user?.id} selectedTaskId={selectedTaskId} onSelectTask={(task) => setSelectedTaskId(task.id)}/>
 
       <View style={styles.section}><Text style={[styles.sectionLabel, { color: colors.primary }]}>CURRENT TASK</Text>
         {orderWindowActive ? <View style={styles.emptyCard}><Text style={styles.emptyTitle}>Order-taking task is active</Text><Text style={styles.emptyText}>Register a customer below to open their order workspace.</Text></View> : currentTask ? (() => {

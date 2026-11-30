@@ -60,11 +60,17 @@ export function OrderForm({ shopId, type }: { shopId: string; type: 'DINE_IN' | 
 function OrderEditor({ order, shopId, done }: { order: Order; shopId: string; done: () => void }) {
   const [lines, setLines] = useState(order.items.map((item) => ({ ...item, instructions: item.instructions ?? '' })))
   const [reason, setReason] = useState('')
+  const idempotency = useRef<{ body: string; key: string } | undefined>(undefined)
   const menu = useQuery({ queryKey: ['order-menu', shopId], queryFn: () => apiClient<{ id: string; items: MenuItem[] }[]>(`/api/menu/${shopId}`) })
-  const save = useMutation({ mutationFn: () => apiClient(`/api/orders/${shopId}/${order.id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ version: order.version, reason, items: lines.map(({ id, menuItemId, quantity, instructions }) => ({ id: id || undefined, menuItemId, quantity, instructions })) }),
-  }), onSuccess: done })
+  const save = useMutation({ mutationFn: () => {
+    const body = JSON.stringify({ version: order.version, reason, items: lines.map(({ id, menuItemId, quantity, instructions }) => ({ id: id || undefined, menuItemId, quantity, instructions })) })
+    if (idempotency.current?.body !== body) idempotency.current = { body, key: crypto.randomUUID() }
+    return apiClient(`/api/orders/${shopId}/${order.id}`, {
+      method: 'PATCH',
+      body,
+      headers: { 'Idempotency-Key': idempotency.current.key },
+    })
+  }, onSuccess: done })
   return <form className="form-body" onSubmit={(event) => { event.preventDefault(); if (lines.length) save.mutate() }}>
     <ErrorNotice error={save.error || menu.error} />
     {lines.map((line, index) => <div className="settings-grid" key={line.id || line.menuItemId}>

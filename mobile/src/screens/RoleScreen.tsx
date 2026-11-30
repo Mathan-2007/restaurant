@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { apiRequest } from '../services/api';
+import { apiRequest, apiRequestIdempotent } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
 import { colors, radius, spacing } from '../theme/theme';
 import { SlideToComplete } from '../components/SlideToComplete';
@@ -151,7 +151,7 @@ export function RoleScreen({ title, mode }: { title: string; mode: string }) {
     setMutating(true); setError(null);
     try {
       const items = Object.values(cart).map((line) => ({ menuItemId: line.item.id, quantity: line.quantity, instructions: line.instructions || undefined }));
-      await apiRequest(`/api/orders/${selectedShopId}`, { method: 'POST', headers: { 'Idempotency-Key': `mobile-${Date.now()}-${Math.random()}` }, body: JSON.stringify({ type: 'DINE_IN', tableId: selectedTableId, items }) }, true);
+      await apiRequestIdempotent(`/api/orders/${selectedShopId}`, { method: 'POST', body: JSON.stringify({ type: 'DINE_IN', tableId: selectedTableId, items }) }, 'order.create.legacy-dine-in');
       setCart({}); setSelectedTableId(null); await load();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to submit order'); }
     finally { setMutating(false); }
@@ -162,7 +162,7 @@ export function RoleScreen({ title, mode }: { title: string; mode: string }) {
     setMutating(true); setError(null);
     try {
       const items = Object.values(cart).map((line) => ({ menuItemId: line.item.id, quantity: line.quantity, instructions: line.instructions || undefined }));
-      await apiRequest(`/api/orders/${selectedShopId}`, { method: 'POST', headers: { 'Idempotency-Key': `mobile-${Date.now()}-${Math.random()}` }, body: JSON.stringify({ type: 'TAKEAWAY', items }) }, true);
+      await apiRequestIdempotent(`/api/orders/${selectedShopId}`, { method: 'POST', body: JSON.stringify({ type: 'TAKEAWAY', items }) }, 'order.create.legacy-takeaway');
       setCart({}); await load();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to create takeaway'); }
     finally { setMutating(false); }
@@ -213,7 +213,7 @@ export function RoleScreen({ title, mode }: { title: string; mode: string }) {
       const body: any = { methodCode: paymentMethod };
       if (paymentAmount) body.amount = paymentAmount;
       if (paymentReference && paymentMethod !== 'CASH') body.reference = paymentReference;
-      await apiRequest(`/api/payments/${selectedShopId}/${orderId}/pay`, { method: 'POST', headers: { 'Idempotency-Key': `mobile-pay-${Date.now()}-${Math.random()}` }, body: JSON.stringify(body) }, true);
+      await apiRequestIdempotent(`/api/payments/${selectedShopId}/${orderId}/pay`, { method: 'POST', body: JSON.stringify(body) }, 'payment.collect');
       setPaymentAmount(''); setPaymentReference(''); await load();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Manual payment confirmation failed'); }
     finally { setMutating(false); }

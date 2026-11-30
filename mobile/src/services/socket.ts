@@ -9,7 +9,7 @@ export async function connectShopSocket(shopId: string, onEvent: (eventName: str
   if (!socket) {
     socket = io(API_URL, { auth: { token: session.accessToken }, transports: ['websocket'], reconnection: true });
   }
-  const events = ['order.created', 'order.revised', 'order.status', 'kitchen.ready', 'payment.confirmed', 'task.updated', 'notification.created', 'table.updated'];
+  const events = ['order.created', 'order.updated', 'order.revised', 'order.status', 'kitchen.ready', 'payment.requested', 'payment.confirmed', 'task.updated', 'notification.created', 'table.updated'];
   const handlers = events.map((eventName) => {
     const handler = (payload: { eventId?: string }) => onEvent(eventName, payload?.eventId);
     socket!.on(eventName, handler);

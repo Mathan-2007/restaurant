@@ -150,6 +150,33 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     expect(partialWorkspace.body.data.outstandingAmount).toBe('9.5');
   });
 
+  it('allows a cashier to revise only their own unpaid takeaway order', async () => {
+    const visit = await post('CASHIER', `/api/orders/${shopId}/visits`, {
+      type: 'TAKEAWAY', customerName: 'Takeaway Revision Guest', customerPhone: '5552468112',
+    }, randomUUID());
+    expect(visit.status, JSON.stringify(visit.body)).toBe(201);
+    const created = await post('CASHIER', `/api/orders/${shopId}`, {
+      type: 'TAKEAWAY', visitId: visit.body.data.id, items: [{ menuItemId, quantity: 1 }],
+    }, randomUUID());
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const cashier = accounts.get('CASHIER')!;
+    const revised = await cashier.agent.patch(`/api/orders/${shopId}/${created.body.data.id}`)
+      .set('X-CSRF-Token', cashier.csrf).set('Idempotency-Key', randomUUID()).send({
+        version: created.body.data.version, reason: 'Customer added another portion',
+        items: [{ id: created.body.data.items[0].id, menuItemId, quantity: 2 }],
+      });
+    expect(revised.status, JSON.stringify(revised.body)).toBe(200);
+    expect(revised.body.data.items[0].quantity).toBe(2);
+    expect(revised.body.data.status).toBe('AWAITING_PAYMENT');
+    const waiter = accounts.get('WAITER')!;
+    const denied = await waiter.agent.patch(`/api/orders/${shopId}/${created.body.data.id}`)
+      .set('X-CSRF-Token', waiter.csrf).set('Idempotency-Key', randomUUID()).send({
+        version: revised.body.data.version, reason: 'Try to edit another employee order',
+        items: [{ id: revised.body.data.items[0].id, menuItemId, quantity: 3 }],
+      });
+    expect(denied.status).toBe(403);
+  });
+
   it('requires an active server-time ORDER_TAKING assignment for every new order', async () => {
     const waiterRole = await prisma.role.findUniqueOrThrow({ where: { name: 'WAITER' } });
     const passwordHash = await argon2.hash(password);
@@ -184,7 +211,9 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
   });
 
   it('releases a takeaway only after split collection, handles retries and reconciles partial and full refunds', async () => {
-    const created = await post('CASHIER', `/api/orders/${shopId}`, { type: 'TAKEAWAY', items: [{ menuItemId, quantity: 1 }] }, randomUUID());
+    const visit = await post('CASHIER', `/api/orders/${shopId}/visits`, { type: 'TAKEAWAY', customerName: 'Split Tender Guest', customerPhone: `555${Date.now().toString().slice(-8)}` }, randomUUID());
+    expect(visit.status, JSON.stringify(visit.body)).toBe(201);
+    const created = await post('CASHIER', `/api/orders/${shopId}`, { type: 'TAKEAWAY', visitId: visit.body.data.id, items: [{ menuItemId, quantity: 1 }] }, randomUUID());
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const { id, total, status } = created.body.data;
     expect(status).toBe('AWAITING_PAYMENT');
@@ -200,8 +229,13 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     expect(retry.body.data.payment.id).toBe(payment.id);
     expect(await prisma.splitPayment.count({ where: { paymentId: payment.id } })).toBe(2);
     expect(await prisma.kitchenTicket.count({ where: { orderId: id } })).toBe(1);
+    expect((await prisma.order.findUniqueOrThrow({ where: { id } })).status).toBe('SUBMITTED');
+    expect((await accounts.get('CASHIER')!.agent.get(`/api/orders/${shopId}/visits/${visit.body.data.id}`)).body.data.status).toBe('ONGOING');
     await prepare(id);
+    expect((await prisma.order.findUniqueOrThrow({ where: { id } })).status).toBe('READY');
+    expect((await accounts.get('CASHIER')!.agent.get(`/api/orders/${shopId}/visits/${visit.body.data.id}`)).body.data.status).toBe('ONGOING');
     expect((await post('CASHIER', `/api/orders/${shopId}/${id}/status`, { status: 'COMPLETED' })).status).toBe(200);
+    expect((await accounts.get('CASHIER')!.agent.get(`/api/orders/${shopId}/visits/${visit.body.data.id}`)).body.data.status).toBe('COMPLETED');
     const refunds = `/api/operations/${shopId}/refunds`;
     for (const [payoutMethod, expected] of [['CASH', 'PARTIALLY_REFUNDED'], ['UPI', 'REFUNDED']]) {
       const submitted = await post('CASHIER', `${refunds}/${payment.id}/request`, { amount: half, reason: 'Fixture customer refund' }, randomUUID());
@@ -265,6 +299,38 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     expect((await post('WAITER', path, { checklistIds: [checklist.id] })).body.data.status).toBe('IN_PROGRESS');
     expect((await post('CASHIER', path, { checklistIds: [checklist.id] })).body.data.status).toBe('COMPLETED');
     expect(await prisma.taskCompletionRecord.count({ where: { assignmentId: taskId } })).toBe(2);
+  });
+
+  it('lets an authorized manager reopen an overdue task with an audited future deadline', async () => {
+    const start = new Date(Date.now() - 60 * 60_000);
+    const end = new Date(Date.now() - 10 * 60_000);
+    const task = await post('MANAGER', `/api/tasks/${shopId}`, {
+      title: 'Reopen overdue service task', scheduledStart: start.toISOString(), scheduledEnd: end.toISOString(), memberIds: [(await accounts.get('WAITER')!.agent.get('/api/auth/me')).body.data.id],
+    });
+    expect(task.status, JSON.stringify(task.body)).toBe(201);
+    const taskId = task.body.data.id;
+    const path = `/api/tasks/${shopId}/${taskId}`;
+    const lateCompletion = await post('WAITER', `${path}/complete`);
+    expect(lateCompletion.status).toBe(409);
+    expect(lateCompletion.body.error.code).toBe('TASK_DEADLINE_PASSED');
+
+    const reason = 'Allow the late sanitation task to be finished';
+    const scheduledEnd = new Date(Date.now() + 30 * 60_000);
+    const reopened = await post('MANAGER', `${path}/reopen`, { scheduledEnd: scheduledEnd.toISOString(), reason });
+    expect(reopened.status, JSON.stringify(reopened.body)).toBe(200);
+    expect(reopened.body.data.status).toBe('AVAILABLE');
+    expect(new Date(reopened.body.data.scheduledEnd).getTime()).toBe(scheduledEnd.getTime());
+    const auditRow = await prisma.auditLog.findFirstOrThrow({ where: { shopId, action: 'TASK_REOPENED', resourceId: taskId } });
+    expect(auditRow.reason).toBe(reason);
+    expect(auditRow.beforeJson).toMatchObject({ scheduledEnd: end.toISOString() });
+    expect(auditRow.afterJson).toMatchObject({ scheduledEnd: scheduledEnd.toISOString() });
+
+    const closedAgain = await post('MANAGER', `${path}/reopen`, { scheduledEnd: new Date(Date.now() + 60 * 60_000).toISOString(), reason });
+    expect(closedAgain.status).toBe(409);
+    expect(closedAgain.body.error.code).toBe('TASK_REOPEN_STATE');
+    const otherBranch = await prisma.shop.create({ data: { code: `OTHER-${tag}`, name: 'Unassigned branch' } });
+    const crossBranch = await post('MANAGER', `/api/tasks/${otherBranch.id}/${taskId}/reopen`, { scheduledEnd: new Date(Date.now() + 60 * 60_000).toISOString(), reason });
+    expect(crossBranch.status).toBe(403);
   });
 
   it('creates independent copies by role and records a manager review for only the submitted copy', async () => {
@@ -381,18 +447,33 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     }, randomUUID());
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const order = created.body.data;
+    const firstTicketId = order.kitchenTickets[0].id;
     await prisma.menuItem.update({ where: { id: menuItemId }, data: { price: '12.25' } });
     await prisma.shopSettings.update({ where: { shopId }, data: { taxPercent: '10.00' } });
     const { agent, csrf } = accounts.get('WAITER')!;
-    const revision = await agent.patch(`/api/orders/${shopId}/${order.id}`).set('X-CSRF-Token', csrf).send({
+    const editKey = randomUUID();
+    const editBody = {
       version: order.version, reason: 'Guest updated the meal',
       items: [{ id: order.items.find((line: { menuItemId: string }) => line.menuItemId === menuItemId).id, menuItemId, quantity: 2, instructions: 'No garnish' }, { menuItemId: added.id, quantity: 1 }],
-    });
+    };
+    const revision = await agent.patch(`/api/orders/${shopId}/${order.id}`).set('X-CSRF-Token', csrf).set('Idempotency-Key', editKey).send(editBody);
     expect(revision.status, JSON.stringify(revision.body)).toBe(200);
     expect(revision.body.data.subtotal).toBe('24');
     expect(revision.body.data.tax).toBe('1.2');
+    const replayedRevision = await agent.patch(`/api/orders/${shopId}/${order.id}`).set('X-CSRF-Token', csrf).set('Idempotency-Key', editKey).send(editBody);
+    expect(replayedRevision.status, JSON.stringify(replayedRevision.body)).toBe(200);
+    expect(replayedRevision.body.data.version).toBe(revision.body.data.version);
+    expect(await prisma.orderRevision.count({ where: { orderId: order.id } })).toBe(1);
+    const mismatchedReplay = await agent.patch(`/api/orders/${shopId}/${order.id}`).set('X-CSRF-Token', csrf).set('Idempotency-Key', editKey).send({ ...editBody, reason: 'Different edit' });
+    expect(mismatchedReplay.status).toBe(409);
     const revisedTicket = await prisma.kitchenTicket.findFirstOrThrow({ where: { orderId: order.id, revisionNumber: 2 }, include: { items: true } });
     expect(revisedTicket.items.map(({ changeType }) => changeType).sort()).toEqual(['ADDED', 'CHANGED', 'REMOVED']);
+    const revisionEvents = await prisma.outboxEvent.findMany({ where: { type: 'order.revised' }, orderBy: { createdAt: 'desc' }, take: 20 });
+    const revisionEvent = revisionEvents.find((event) => (event.payload as { ticketId?: string }).ticketId === revisedTicket.id);
+    expect(revisionEvent?.payload).toMatchObject({ shopId, orderId: order.id, ticketId: revisedTicket.id, revisionNumber: 2, edited: true });
+    const staleAccept = await post('KITCHEN_STAFF', `/api/kitchen/${shopId}/tickets/${firstTicketId}/status`, { status: 'ACCEPTED' });
+    expect(staleAccept.status).toBe(409);
+    expect(staleAccept.body.error.code).toBe('TICKET_OUTDATED');
     const base = `/api/kitchen/${shopId}/tickets/${revisedTicket.id}`;
     expect((await post('KITCHEN_STAFF', `${base}/status`, { status: 'ACCEPTED' })).status).toBe(200);
     expect((await post('KITCHEN_STAFF', `${base}/status`, { status: 'PREPARING' })).status).toBe(200);
@@ -474,21 +555,38 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     const menu = await prisma.menuItem.create({ data: { categoryId: category.id, name: 'Fixture plate', price: 25 } });
     const supplier = await send('/api/admin/suppliers', { code: `SUP-${tag}`, name: 'Fixture grower' });
     expect(supplier.status, JSON.stringify(supplier.body)).toBe(201);
+    expect((await admin.agent.get('/api/admin/suppliers?limit=100')).body.data.items.some((item: any) => item.id === supplier.body.data.id)).toBe(true);
+    expect((await admin.agent.patch(`/api/admin/suppliers/${supplier.body.data.id}`).set('X-CSRF-Token', admin.csrf).send({ phone: '5550100' })).status).toBe(200);
+    expect((await send(`/api/admin/suppliers/${supplier.body.data.id}/archive`, { active: false, reason: 'Temporarily inactive' })).status).toBe(200);
+    expect((await send(`/api/admin/suppliers/${supplier.body.data.id}/archive`, { active: true, reason: 'Supplier restored' })).status).toBe(200);
     const item = await send(`/api/inventory/${branch}/items`, { name: 'Onion', category: 'Vegetables', unit: 'KG', minimum: '0.500' });
     expect(item.status, JSON.stringify(item.body)).toBe(201);
     const ingredient = item.body.data.id;
     async function buy(quantity: string, unit: string, unitPrice: string) {
-      const purchase = await send('/api/admin/purchases', {
+      const purchaseBody = {
         shopId: branch, supplierId: supplier.body.data.id, purchaseDate: new Date().toISOString(),
         items: [{ inventoryItemId: ingredient, name: 'Onion', quantity, unit, unitPrice }],
-      });
+      };
+      const key = randomUUID();
+      const [purchase, replay] = await Promise.all([
+        send('/api/admin/purchases', purchaseBody, key),
+        send('/api/admin/purchases', purchaseBody, key),
+      ]);
       expect(purchase.status, JSON.stringify(purchase.body)).toBe(201);
+      expect(replay.status, JSON.stringify(replay.body)).toBe(200);
+      expect(replay.body.data.id).toBe(purchase.body.data.id);
+      expect(purchase.body.data).not.toHaveProperty('requestKey');
+      expect(purchase.body.data).not.toHaveProperty('requestFingerprint');
+      expect((await send('/api/admin/purchases', { ...purchaseBody, notes: 'Changed request' }, key)).status).toBe(409);
       const id = purchase.body.data.id;
       const approved = await send(`/api/admin/purchases/${id}/approve`, { reason: 'Received and counted delivery' });
       expect(approved.status, JSON.stringify(approved.body)).toBe(200);
       return id;
     }
     const firstPurchase = await buy('2', 'KG', '10');
+    const purchaseList = await admin.agent.get(`/api/admin/purchases?branchId=${branch}&limit=100`);
+    expect(purchaseList.status).toBe(200);
+    expect(purchaseList.body.data.items.some((row: any) => row.id === firstPurchase && row.items.length === 1 && row.supplier.name === 'Fixture grower')).toBe(true);
     await buy('1000', 'G', '0.04');
     const recipe = (expectedVersion: number, quantity: string) => admin.agent.put(`/api/inventory/${branch}/recipes/${menu.id}`).set('X-CSRF-Token', admin.csrf).send({
       expectedVersion, reason: 'Set tested recipe portion', ingredients: [{ inventoryItemId: ingredient, quantity, unit: 'G' }],
@@ -532,6 +630,10 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     const expense = await send('/api/admin/expenses', { shopId: branch, category: 'Utilities', amount: '3.00', expenseDate: new Date().toISOString(), paymentStatus: 'PAID' });
     expect(expense.status, JSON.stringify(expense.body)).toBe(201);
     expect((await send(`/api/admin/expenses/${expense.body.data.id}/approve`, { reason: 'Utility receipt reviewed' })).status).toBe(200);
+    const datedExpenses = await admin.agent.get(`/api/admin/expenses?branchId=${branch}&start=${encodeURIComponent(new Date(Date.now() - 86400000).toISOString())}&end=${encodeURIComponent(new Date(Date.now() + 86400000).toISOString())}`);
+    expect(datedExpenses.status).toBe(200);
+    expect(datedExpenses.body.data.items.some((item: any) => item.id === expense.body.data.id)).toBe(true);
+    expect((await admin.agent.get('/api/admin/expenses?start=not-a-date')).status).toBe(400);
     const waiter = await prisma.role.findUniqueOrThrow({ where: { name: 'WAITER' } });
     const payee = await prisma.user.create({ data: { email: `accounting-${tag}@restaurant.test`, fullName: 'Accounting fixture', roleId: waiter.id, passwordHash: await argon2.hash(password) } });
     await prisma.employeeShopAssignment.create({ data: { userId: payee.id, shopId: branch } });
@@ -541,10 +643,16 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     const payrollPath = `/api/admin/payroll/${payroll.body.data.id}`;
     expect((await send(`${payrollPath}/approve`, { reason: 'Verified payroll amount' })).status).toBe(200);
     expect((await send(`${payrollPath}/pay`, { reason: 'Recorded cash payout' })).status).toBe(200);
+    const payrollList = await admin.agent.get(`/api/admin/payroll?branchId=${branch}`);
+    expect(payrollList.status).toBe(200);
+    expect(payrollList.body.data.items.find((item: any) => item.id === payroll.body.data.id)).toMatchObject({ status: 'PAID', user: { id: payee.id, fullName: 'Accounting fixture' }, shop: { id: branch, name: expect.any(String) } });
 
     const refundPath = `/api/operations/${branch}/refunds`;
     const refund = await send(`${refundPath}/${paid.body.data.payment.id}/request`, { amount: '11.00', reason: 'Returned one charge' }, randomUUID());
     expect(refund.status, JSON.stringify(refund.body)).toBe(201);
+    const adminRefundList = await accounts.get('ADMIN')!.agent.get(refundPath);
+    expect(adminRefundList.status).toBe(200);
+    expect(adminRefundList.body.data.refunds.some((item: any) => item.id === refund.body.data.id)).toBe(true);
     expect((await send(`${refundPath}/${refund.body.data.id}/approve`, { decision: 'APPROVED', payoutMethod: 'CASH', reason: 'Approved and paid refund' })).status).toBe(200);
     const reconciled = await admin.agent.get(summaryUrl);
     expect(reconciled.status, JSON.stringify(reconciled.body)).toBe(200);
@@ -816,15 +924,21 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     const created = await post('MANAGER', `/api/tasks/${shopId}`, {
       title: 'Optional evidence setup', operationalType: 'PHOTO_EVIDENCE', photoAllowed: true,
       scheduledStart: new Date(Date.now() - 60000).toISOString(), scheduledEnd: new Date(Date.now() + 4 * 60000).toISOString(),
-      memberIds: [member],
+      memberIds: [member], checklist: [{ label: 'Optional mop check', isRequired: false }],
     });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     expect(created.body.data).toMatchObject({ operationalType: 'PHOTO_EVIDENCE', photoAllowed: true, photoRequired: false });
     const taskId = created.body.data.id;
+    expect(await prisma.taskChecklist.findMany({ where: { assignmentId: taskId }, select: { label: true, isRequired: true } })).toEqual([{ label: 'Optional mop check', isRequired: false }]);
     const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/nb8AAAAASUVORK5CYII=', 'base64');
     const uploaded = await agent.post(`/api/operations/${shopId}/tasks/${taskId}/photo`).set('X-CSRF-Token', csrf).attach('photos', picture, { filename: 'optional.png', contentType: 'image/png' });
     expect(uploaded.status, JSON.stringify(uploaded.body)).toBe(201);
     expect(await prisma.taskPhotoEvidence.count({ where: { assignmentId: taskId, userId: member } })).toBe(1);
+    const evidence = await prisma.taskPhotoEvidence.findFirstOrThrow({ where: { assignmentId: taskId, userId: member }, select: { storagePath: true } });
+    await (await import('node:fs/promises')).unlink(evidence.storagePath);
+    await prisma.taskAssignment.update({ where: { id: taskId }, data: { scheduledEnd: new Date(Date.now() - 1000) } });
+    const lateEvidence = await agent.post(`/api/operations/${shopId}/tasks/${taskId}/photo`).set('X-CSRF-Token', csrf).attach('photos', picture, { filename: 'late.png', contentType: 'image/png' });
+    expect(lateEvidence.status).toBe(404);
   });
 
   it('checks live branch membership, permissions and session revocation on the existing socket', async () => {
@@ -835,9 +949,11 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     const server = new SocketServer(http);
     initializeSockets(server);
     const manager = accounts.get('MANAGER')!;
+    const cashier = accounts.get('CASHIER')!;
     const admin = accounts.get('ADMIN')!;
     const actorId = (await manager.agent.get('/api/auth/me')).body.data.id;
     const client = connectSocket(`http://127.0.0.1:${endpoint.port}`, { extraHeaders: { Cookie: manager.cookie }, reconnection: false, transports: ['websocket'] });
+    const cashierClient = connectSocket(`http://127.0.0.1:${endpoint.port}`, { extraHeaders: { Cookie: cashier.cookie }, reconnection: false, transports: ['websocket'] });
     function receive(event: string): Promise<[{ eventId?: string }]> {
       return new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
@@ -853,12 +969,27 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     }
     try {
       await receive('connect');
+      const cashierConnected = new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('Timed out waiting for cashier socket connection')), 3000);
+        cashierClient.once('connect', () => { clearTimeout(timeout); resolve(); });
+      });
+      await cashierConnected;
       const other = await prisma.shop.create({ data: { code: `LIVE-${tag}`, name: 'Other live branch' } });
       expect(await client.timeout(2000).emitWithAck('shop.subscribe', { shopId: other.id })).toEqual({ ok: false });
       expect(await client.timeout(2000).emitWithAck('shop.subscribe', { shopId })).toEqual({ ok: true });
+      expect(await cashierClient.timeout(2000).emitWithAck('shop.subscribe', { shopId })).toEqual({ ok: true });
       const orderReceived = receive('order.updated');
       await publishShopEvent(server, 'order.updated', 'fixture-allowed', { shopId });
       expect((await orderReceived)[0].eventId).toBe('fixture-allowed');
+      const revisionReceived = receive('order.revised');
+      await publishShopEvent(server, 'order.revised', 'fixture-revision', { shopId });
+      expect((await revisionReceived)[0].eventId).toBe('fixture-revision');
+      const paymentRequested = new Promise<{ eventId?: string }>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('Timed out waiting for payment.requested')), 3000);
+        cashierClient.once('payment.requested', (payload: { eventId?: string }) => { clearTimeout(timeout); resolve(payload); });
+      });
+      await publishShopEvent(server, 'payment.requested', 'fixture-payment-request', { shopId });
+      expect((await paymentRequested).eventId).toBe('fixture-payment-request');
       const editPermission = (allowed: boolean) => admin.agent.put('/api/admin/permissions').set('X-CSRF-Token', admin.csrf).send({
         roleName: 'MANAGER', module: 'ORDERS', action: 'VIEW', allowed, reason: 'Verify live permission behavior',
       });
@@ -879,6 +1010,7 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
       expect((await manager.agent.get('/api/auth/me')).status).toBe(401);
     } finally {
       client.close();
+      cashierClient.close();
       await server.close();
     }
   });

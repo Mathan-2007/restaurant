@@ -6,11 +6,6 @@
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
-    "splash": {
-      "image": "./assets/splash-icon.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#FFFDF9"
-    },
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.restaurantos.mobile"
@@ -28,11 +23,18 @@
         "android.permission.RECORD_AUDIO",
         "android.permission.POST_NOTIFICATIONS"
       ],
-      "usesCleartextTraffic": true,
       "predictiveBackGestureEnabled": false
     },
     "plugins": [
       "expo-secure-store",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 200,
+          "backgroundColor": "#FFFDF9"
+        }
+      ],
       [
         "expo-camera",
         {
@@ -50,7 +52,9 @@
         {
           "iosUrlScheme": "com.googleusercontent.apps.placeholder"
         }
-      ]
+      ],
+      "expo-audio",
+      "expo-asset"
     ],
     "web": {
       "favicon": "./assets/favicon.png"

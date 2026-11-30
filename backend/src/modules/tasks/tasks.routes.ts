@@ -165,7 +165,7 @@ tasksRouter.post('/:shopId/:taskId/complete', requireShop, async (req, res, next
       if (['COMPLETED', 'CANCELLED', 'REJECTED', 'AWAITING_APPROVAL'].includes(task.status)) throw new ApiError(409, 'Task is closed', 'TASK_CLOSED');
       const now = new Date();
       if (task.scheduledStart > now) throw new ApiError(409, 'Task is not scheduled to start yet', 'TASK_NOT_STARTED');
-      if (task.scheduledEnd < now) throw new ApiError(409, 'Task deadline passed; ask a manager to reopen or extend it', 'TASK_DEADLINE_PASSED');
+      if (task.scheduledEnd <= now) throw new ApiError(409, 'Task deadline passed; ask a manager to reopen or extend it', 'TASK_DEADLINE_PASSED');
       const earliestCompletion = new Date(Math.max(task.scheduledStart.getTime(), task.scheduledEnd.getTime() - 5 * 60 * 1000));
       if (now < earliestCompletion) throw new ApiError(409, 'Task completion unlocks during the final five minutes of its scheduled time', 'TASK_COMPLETION_TOO_EARLY');
       const ids = new Set(input.checklistIds);
@@ -228,6 +228,27 @@ tasksRouter.post('/:shopId/:taskId/cancel', requireRole('MANAGER'), requireShop,
       if (['COMPLETED', 'REJECTED', 'CANCELLED'].includes(task.status)) throw new ApiError(409, 'This task is closed', 'TASK_CLOSED');
       const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { status: 'CANCELLED' } });
       await taskAudit(tx, req, 'TASK_CANCELLED', 'task', taskId, { status: value.status }, { status: task.status }, input.reason);
+      await taskChanged(tx, shopId, taskId);
+      return value;
+    });
+    ok(res, updated);
+  } catch (error) { next(error); }
+});
+
+tasksRouter.post('/:shopId/:taskId/reopen', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+  try {
+    const { shopId, taskId } = routeParams(req);
+    const input = z.object({ scheduledEnd: z.coerce.date(), reason: z.string().trim().min(3).max(300) }).parse(req.body);
+    const now = new Date();
+    if (input.scheduledEnd <= now) throw new ApiError(400, 'The new deadline must be in the future', 'TASK_TIME_RANGE');
+    const updated = await prisma.$transaction(async (tx) => {
+      const task = await lockTask(tx, shopId, taskId);
+      if (task.scheduledEnd > now && task.status !== 'OVERDUE') throw new ApiError(409, 'Only overdue tasks can be reopened', 'TASK_REOPEN_STATE');
+      if (['COMPLETED', 'CANCELLED', 'REJECTED', 'AWAITING_APPROVAL'].includes(task.status)) throw new ApiError(409, 'This task cannot be reopened', 'TASK_REOPEN_STATE');
+      if (input.scheduledEnd <= task.scheduledEnd) throw new ApiError(400, 'The new deadline must extend the current deadline', 'TASK_TIME_RANGE');
+      const status = task.actualStart ? 'IN_PROGRESS' : 'AVAILABLE';
+      const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { scheduledEnd: input.scheduledEnd, status }, include: taskInclude });
+      await taskAudit(tx, req, 'TASK_REOPENED', 'task', taskId, { status, scheduledEnd: input.scheduledEnd.toISOString() }, { status: task.status, scheduledEnd: task.scheduledEnd.toISOString() }, input.reason);
       await taskChanged(tx, shopId, taskId);
       return value;
     });

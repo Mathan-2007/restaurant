@@ -126,6 +126,6 @@ export async function createKitchenTicket(tx: Prisma.TransactionClient, order: T
     include: { items: true },
   });
   await enqueueKitchenPrint(tx, ticket, order);
-  await tx.outboxEvent.create({ data: { type: changes ? 'order.updated' : 'order.created', payload: { shopId: order.shopId, orderId: order.id, ticketId: ticket.id, revisionNumber: order.version, edited: !!changes } } });
+  await tx.outboxEvent.create({ data: { type: changes ? 'order.revised' : 'order.created', payload: { shopId: order.shopId, orderId: order.id, ticketId: ticket.id, revisionNumber: order.version, edited: !!changes } } });
   return ticket;
 }

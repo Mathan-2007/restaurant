@@ -30,6 +30,7 @@ const createVisitSchema = z.object({ type: z.enum(['DINE_IN', 'TAKEAWAY']), cust
 });
 const readCommitted = { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted };
 const createScope = 'order.create';
+const editScope = 'order.edit';
 const createVisitScope = 'customer-visit.create';
 const tableSelection = { include: { table: { select: { id: true, number: true, name: true, status: true } } } } satisfies Prisma.Order$tableSessionArgs;
 const listInclude = { items: true, tableSession: tableSelection, kitchenTickets: { orderBy: { revisionNumber: 'desc' }, take: 1 }, payments: collectedPaymentSelection } satisfies Prisma.OrderInclude;
@@ -127,7 +128,7 @@ async function availableMenu(tx: Prisma.TransactionClient, shopId: string, ids: 
 async function replay(key: string, fingerprint: string) {
   const previous = await prisma.idempotencyKey.findUnique({ where: { key } });
   if (!previous) return null;
-  if (previous.fingerprint !== fingerprint) throw new ApiError(409, 'This idempotency key was used for a different order', 'IDEMPOTENCY_CONFLICT');
+  if (previous.fingerprint !== fingerprint) throw new ApiError(409, 'This idempotency key was used for a different request', 'IDEMPOTENCY_CONFLICT');
   return previous.resultJson;
 }
 
@@ -325,16 +326,25 @@ function lineSnapshot(item: OrderItem) {
   return { id: item.id, menuItemId: item.menuItemId, name: item.nameSnapshot, quantity: item.quantity, unitPrice: item.unitPrice.toString(), lineTotal: item.lineTotal.toString(), instructions: item.instructions };
 }
 
-ordersRouter.patch('/:shopId/:orderId', requireRole('WAITER', 'MANAGER'), requireShop, async (req, res, next) => {
+ordersRouter.patch('/:shopId/:orderId', requireRole('WAITER', 'CASHIER', 'MANAGER'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const input = editSchema.parse(req.body);
     const { shopId, orderId } = params;
     const actor = req.auth!;
-    const updated = await prisma.$transaction(async (tx) => {
+    const suppliedKey = req.headers['idempotency-key'];
+    if (typeof suppliedKey !== 'string' || suppliedKey.length < 8 || suppliedKey.length > 200) throw new ApiError(400, 'An idempotency key is required', 'IDEMPOTENCY_REQUIRED');
+    const key = hash([editScope, shopId, actor.userId, orderId, suppliedKey]);
+    const fingerprint = hash(input);
+    const previous = await replay(key, fingerprint);
+    if (previous) { ok(res, previous); return; }
+    try {
+      const updated = await prisma.$transaction(async (tx) => {
+      await tx.idempotencyKey.create({ data: { key, scope: editScope, actorId: actor.userId, shopId, fingerprint, expiresAt: new Date(Date.now() + 86_400_000) } });
       await lockOrder(tx, shopId, orderId);
       const order = await tx.order.findUniqueOrThrow({ where: { id: orderId }, include: listInclude });
       if (actor.role === 'WAITER' && (order.type !== 'DINE_IN' || order.createdById !== actor.userId)) throw new ApiError(403, 'You cannot edit this order', 'ORDER_ROLE');
+      if (actor.role === 'CASHIER' && (order.type !== 'TAKEAWAY' || order.createdById !== actor.userId)) throw new ApiError(403, 'You cannot edit this order', 'ORDER_ROLE');
       if (order.version !== input.version) throw new ApiError(409, 'The order changed. Refresh and retry.', 'OPTIMISTIC_CONFLICT');
       const editable = ['SUBMITTED', 'ACCEPTED', 'PREPARING', 'PARTIALLY_READY'].includes(order.status) || (order.type === 'TAKEAWAY' && order.status === 'AWAITING_PAYMENT');
       if (!editable || order.payments.length || await tx.invoice.count({ where: { orderId } })) throw new ApiError(409, 'This order can no longer be edited', 'ORDER_EDIT_NOT_ALLOWED');
@@ -383,7 +393,11 @@ ordersRouter.patch('/:shopId/:orderId', requireRole('WAITER', 'MANAGER'), requir
       for (const removed of unclaimed.values()) {
         changes.push({ orderItemId: removed.id, name: removed.nameSnapshot, quantity: removed.quantity, instructions: removed.instructions, status: 'CANCELLED', changeType: 'REMOVED' });
       }
-      if (!changes.length) return publicOrder(order);
+      if (!changes.length) {
+        const result = publicOrder(order);
+        await tx.idempotencyKey.update({ where: { key }, data: { resultJson: JSON.parse(JSON.stringify(result)) } });
+        return result;
+      }
       await tx.orderItem.deleteMany({ where: { orderId, id: { in: [...unclaimed.keys()] } } });
       const before = order.items.map(lineSnapshot);
       const after = currentItems.map(lineSnapshot);
@@ -398,9 +412,17 @@ ordersRouter.patch('/:shopId/:orderId', requireRole('WAITER', 'MANAGER'), requir
       await tx.orderRevision.create({ data: { orderId, revisionNumber, editedById: actor.userId, reason: input.reason, beforeJson: before, afterJson: after } });
       if (status !== 'AWAITING_PAYMENT') value.kitchenTickets = [await createKitchenTicket(tx, value, changes)];
       await tx.auditLog.create({ data: { shopId, actorId: actor.userId, module: 'ORDERS', action: 'ORDER_EDITED', resourceType: 'order', resourceId: orderId, requestId: String(req.headers['x-request-id']), reason: input.reason, beforeJson: before, afterJson: after } });
-      return publicOrder(value);
-    }, readCommitted);
-    ok(res, updated);
+      const result = publicOrder(value);
+      await tx.idempotencyKey.update({ where: { key }, data: { resultJson: JSON.parse(JSON.stringify(result)) } });
+      return result;
+      }, readCommitted);
+      ok(res, updated);
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+      const raced = await replay(key, fingerprint);
+      if (!raced) throw error;
+      ok(res, raced);
+    }
   } catch (error) { next(error); }
 });
 

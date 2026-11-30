@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { ActivityIndicator, FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
@@ -7,9 +7,14 @@ import { useAuthStore } from '../stores/authStore';
 import { ManagerHeader } from '../components/ManagerHeader';
 import { colors, radius, spacing } from '../theme/theme';
 import { dateTimeInZone, dateKeyInZone } from '../utils/branchTime';
+import { tasksForBranchDate } from '../utils/operationalSchedule';
 
 type Task = { id: string; title: string; status: string; scheduledStart: string; scheduledEnd: string; operationalType?: string; description?: string; photoEvidence?: unknown[] };
 const dateKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+const nextDateKey = (value: string) => {
+  const [year, month, day] = value.split('-').map(Number);
+  return new Date(Date.UTC(year, month - 1, day + 1)).toISOString().slice(0, 10);
+};
 const timeLabel = (value: string, timezone: string) => new Intl.DateTimeFormat('en-IN', { timeZone: timezone, hour: '2-digit', minute: '2-digit' }).format(new Date(value));
 
 export function ManagerHomeScreen() {
@@ -22,6 +27,7 @@ export function ManagerHomeScreen() {
   const [foodReports, setFoodReports] = useState<any[]>([]);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const [day, setDay] = useState(dateKey(new Date()));
+  const dayManuallyChanged = useRef(false);
   const [timezone, setTimezone] = useState('Asia/Kolkata');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -32,8 +38,9 @@ export function ManagerHomeScreen() {
     try {
       const [branchData] = await Promise.all([apiRequest<any>(`/api/shops/${selectedShopId}/settings`)]);
       const zone = branchData?.shop?.timezone ?? 'Asia/Kolkata';
+      if (!dayManuallyChanged.current) setDay(dateKeyInZone(new Date(), zone));
       const dayStart = dateTimeInZone(day, '00:00', zone).toISOString();
-      const dayEnd = dateTimeInZone(day, '23:59', zone).toISOString();
+      const dayEnd = dateTimeInZone(nextDateKey(day), '00:00', zone).toISOString();
       const [taskData, employeeData, shiftData, menuData, foodData] = await Promise.all([
         apiRequest<any>(`/api/tasks/${selectedShopId}`),
         apiRequest<any>(`/api/employees/${selectedShopId}?limit=50`),
@@ -54,7 +61,7 @@ export function ManagerHomeScreen() {
   }, [selectedShopId, day]);
   useFocusEffect(useCallback(() => { void load(); }, [load]));
 
-  const dayTasks = tasks.filter((task) => dateKeyInZone(task.scheduledStart, timezone) === day).sort((a, b) => Date.parse(a.scheduledStart) - Date.parse(b.scheduledStart));
+  const dayTasks = tasksForBranchDate(tasks, timezone, day);
   const now = Date.now();
   const overdue = dayTasks.filter((task) => task.status === 'OVERDUE' || (!['COMPLETED', 'CANCELLED'].includes(task.status) && Date.parse(task.scheduledEnd) < now));
   const awaiting = dayTasks.filter((task) => task.status === 'AWAITING_APPROVAL');
@@ -69,7 +76,7 @@ export function ManagerHomeScreen() {
     <ManagerHeader title="Store overview"/>
     <ScrollView contentContainerStyle={styles.content} refreshControl={<RefreshControl refreshing={loading} onRefresh={load}/> }>
       <Text style={styles.eyebrow}>MANAGER WORKSPACE</Text><Text style={styles.subtitle}>Manage your team and service.</Text>
-      <View style={styles.dayRow}><Text style={styles.sectionTitle}>Store schedule</Text><TextInput accessibilityLabel="Schedule date, YYYY-MM-DD" value={day} onChangeText={setDay} style={styles.dayInput} placeholder="YYYY-MM-DD"/></View>
+      <View style={styles.dayRow}><Text style={styles.sectionTitle}>Store schedule</Text><TextInput accessibilityLabel="Schedule date, YYYY-MM-DD" value={day} onChangeText={(value) => { dayManuallyChanged.current = true; setDay(value); }} style={styles.dayInput} placeholder="YYYY-MM-DD"/></View>
       <View style={styles.metrics}>
         <Metric label="On duty now" value={String(onDuty)}/><Metric label="Open assignments" value={String(openCount)}/><Metric label="Awaiting review" value={String(awaiting.length + pendingFood.length)}/><Metric label="Overdue" value={String(overdue.length)} danger={overdue.length > 0}/>
       </View>
