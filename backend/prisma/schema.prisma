@@ -133,6 +133,7 @@ model User {
   phone                    String?
   status                   EmployeeStatus           @default(ACTIVE)
   archivedAt               DateTime?
+  deletedAt                DateTime?
   forcePasswordChange      Boolean                  @default(false)
   roleId                   String
   role                     Role                     @relation(fields: [roleId], references: [id])
@@ -176,6 +177,7 @@ model Shop {
   isOpen              Boolean                  @default(true)
   active              Boolean                  @default(true)
   archivedAt          DateTime?
+  deletedAt           DateTime?
   address             String?
   phone               String?
   settings            ShopSettings?

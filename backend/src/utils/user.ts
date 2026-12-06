@@ -1,4 +1,4 @@
-import type { Prisma, RoleName } from '@prisma/client';
+import { Prisma, type RoleName } from '@prisma/client';
 import { ApiError } from './api.js';
 
 export const safeUserFields = {
@@ -22,8 +22,10 @@ export async function validateUserShops(tx: Prisma.TransactionClient, role: Role
   if (role !== 'ADMIN' && role !== 'MANAGER' && shopIds.length !== 1 && !(allowUnassigned && shopIds.length === 0)) {
     throw new ApiError(400, 'Operational employees require exactly one branch', 'INVALID_BRANCH_ASSIGNMENT');
   }
-  if (shopIds.length && await tx.shop.count({ where: { id: { in: shopIds } } }) !== shopIds.length) {
-    throw new ApiError(400, 'One or more branches are invalid', 'INVALID_BRANCH');
+  if (shopIds.length) {
+    // Serialize branch assignment with logical deletion when called in a transaction.
+    const available = await tx.$queryRaw<{id: string}[]>`SELECT id FROM Shop WHERE id IN (${Prisma.join(shopIds)}) AND active = true AND archivedAt IS NULL AND deletedAt IS NULL FOR UPDATE`;
+    if (available.length !== shopIds.length) throw new ApiError(400, 'One or more branches are unavailable', 'INVALID_BRANCH');
   }
 }
 

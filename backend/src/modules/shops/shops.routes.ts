@@ -18,10 +18,10 @@ shopsRouter.get('/', async (req, res, next) => {
     const role = req.auth!.role;
     const userId = req.auth!.userId;
     const shops = role === 'MANAGER'
-      ? await prisma.shop.findMany({ where: { managerAssignments: { some: { userId } } }, include: { settings: true } })
+      ? await prisma.shop.findMany({ where: { deletedAt: null, managerAssignments: { some: { userId } } }, include: { settings: true } })
       : role === 'ADMIN'
-        ? await prisma.shop.findMany({ include: { settings: true } })
-        : await prisma.shop.findMany({ where: { employeeAssignments: { some: { userId } } }, include: { settings: true } });
+        ? await prisma.shop.findMany({ where: { deletedAt: null }, include: { settings: true } })
+        : await prisma.shop.findMany({ where: { deletedAt: null, employeeAssignments: { some: { userId } } }, include: { settings: true } });
     ok(res, shops);
   } catch (error) { next(error); }
 });

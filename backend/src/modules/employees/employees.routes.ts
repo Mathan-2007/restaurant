@@ -83,7 +83,6 @@ employeesRouter.post('/:shopId', requireRole('ADMIN'), requireShop, async (req, 
     const params = routeParams(req);
     const input = employeeSchema.parse(req.body);
     if (req.auth!.role !== 'ADMIN' && input.role === 'MANAGER') throw new ApiError(403, 'Only administrators can create managers', 'FORBIDDEN_ROLE');
-    await validateUserShops(prisma, input.role, input.shopIds);
     const unauthorizedShop = req.auth!.role === 'ADMIN' ? [] : await prisma.managerShopAssignment.findMany({ where: { userId: req.auth!.userId, shopId: { in: input.shopIds } }, select: { shopId: true } });
     if (req.auth!.role !== 'ADMIN' && unauthorizedShop.length !== new Set(input.shopIds).size) throw new ApiError(403, 'Cannot assign employees to an unauthorized shop', 'SHOP_FORBIDDEN');
     if (input.role !== 'MANAGER' && input.shopIds.length !== 1) throw new ApiError(400, 'Non-manager employees must belong to exactly one shop', 'INVALID_SHOP_ASSIGNMENT');
@@ -93,6 +92,7 @@ employeesRouter.post('/:shopId', requireRole('ADMIN'), requireShop, async (req, 
     if (!role) throw new ApiError(400, 'Invalid employee role', 'INVALID_ROLE');
 
     const user = await prisma.$transaction(async (tx) => {
+      await validateUserShops(tx, input.role, input.shopIds);
       const created = await tx.user.create({ data: { fullName: input.fullName, email: input.email, phone: input.phone, passwordHash: await argon2.hash(input.password || 'Change-Me-Now-' + randomUUID().slice(0, 12), { type: argon2.argon2id }), roleId: role.id, forcePasswordChange: true, profile: { create: {} } } });
       if (input.role === 'MANAGER') await tx.managerShopAssignment.createMany({ data: input.shopIds.map((shopId) => ({ userId: created.id, shopId })) });
       else await tx.employeeShopAssignment.create({ data: { userId: created.id, shopId: input.shopIds[0] } });

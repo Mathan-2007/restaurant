@@ -80,6 +80,11 @@ export const requireShop: RequestHandler = async (req, _res, next) => {
     ]);
     if (!hasShop) throw new ApiError(403, 'You cannot access this shop', 'SHOP_FORBIDDEN');
     if (!hasPermission) throw new ApiError(403, 'Permission denied', 'PERMISSION_DENIED');
+    // Admins retain historical read access, but cannot operate deleted branches.
+    if (req.auth.role === 'ADMIN' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+      const shop = await prisma.shop.findUnique({ where: { id: shopId }, select: { deletedAt: true } });
+      if (shop?.deletedAt) throw new ApiError(409, 'This branch was deleted', 'BRANCH_DELETED');
+    }
     next();
   } catch (error) { next(error); }
 };
