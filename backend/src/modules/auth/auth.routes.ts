@@ -131,6 +131,7 @@ authRouter.post('/google', loginLimiter, async (req, res, next) => {
         role: provisioned.role.name,
         employeeShops: provisioned.employeeAssignments.map((assignment) => ({ id: assignment.shop.id, code: assignment.shop.code, name: assignment.shop.name })),
         managerShops: provisioned.managerAssignments.map((assignment) => ({ id: assignment.shop.id, code: assignment.shop.code, name: assignment.shop.name })),
+        forcePasswordChange: provisioned.forcePasswordChange,
       },
     });
   } catch (error) { next(error); }
@@ -143,17 +144,6 @@ authRouter.post('/mobile/logout', requireAccountSession, async (req, res, next) 
   } catch (error) { next(error); }
 });
 
-authRouter.post('/mobile/login', loginLimiter, async (req, res, next) => {
-  try {
-    if (env.NODE_ENV === 'production') throw new ApiError(404, 'Development login is unavailable', 'ROUTE_NOT_AVAILABLE');
-    const input = loginSchema.parse(req.body);
-    const user = await prisma.user.findUnique({ where: { email: input.email }, include: { role: true, employeeAssignments: { include: { shop: true } }, managerAssignments: { include: { shop: true } } } });
-    if (!user || !(await argon2.verify(user.passwordHash, input.password)) || user.archivedAt) throw new ApiError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
-    if (user.status !== 'ACTIVE') throw new ApiError(403, 'Account is not active', 'ACCOUNT_INACTIVE');
-    const token = newSessionToken();
-    const id = sessionKey(token)!;
-    const now = new Date();
-    await prisma.session.create({ data: { id, userId: user.id, expiresAt: new Date(now.getTime() + sessionLifetime), csrfTokenHash: 'derived-from-session-key', userAgent: req.get('user-agent')?.slice(0, 250), ipAddress: req.ip?.slice(0, 45) } });
-    ok(res, { accessToken: token, expiresAt: new Date(now.getTime() + sessionLifetime).toISOString(), csrfToken: createCsrfToken(id), user: { id: user.id, name: user.fullName, email: user.email, role: user.role.name, employeeShops: user.employeeAssignments.map((a) => ({ id: a.shop.id, code: a.shop.code, name: a.shop.name })), managerShops: user.managerAssignments.map((a) => ({ id: a.shop.id, code: a.shop.code, name: a.shop.name })) } });
-  } catch (error) { next(error); }
+authRouter.post('/mobile/login', loginLimiter, async (_req, _res, next) => {
+  next(new ApiError(404, 'Password login is disabled. Use Google Sign-In.', 'ROUTE_NOT_AVAILABLE'));
 });

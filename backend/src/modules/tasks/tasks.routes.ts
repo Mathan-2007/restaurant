@@ -7,24 +7,26 @@ import { z } from 'zod';
 import { prisma } from '../../config/database.js';
 import { requireAuth, requireRole, requireShop } from '../../middleware/auth.js';
 import { ApiError, ok } from '../../utils/api.js';
+import { assertUpcomingTaskMutable } from './taskEditPolicy.js';
 
 export const tasksRouter = Router();
 tasksRouter.use(requireAuth);
 
-const staffRole = z.enum(['CASHIER', 'WAITER', 'KITCHEN_STAFF']);
+const staffRole = z.enum(['CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET']);
 const ids = z.array(z.string().min(1).max(191)).min(1).max(100);
 const targets = {
   memberIds: ids.optional(),
-  memberRoles: z.array(staffRole).min(1).max(3).optional(),
+  memberRoles: z.array(staffRole).min(1).max(4).optional(),
   allEmployees: z.literal(true).optional(),
 };
 type Targets = z.infer<z.ZodObject<typeof targets>>;
 const taskFields = {
   title: z.string().trim().min(2).max(160), description: z.string().trim().max(1000).optional(),
-  operationalType: z.enum(['WRITTEN_INSTRUCTION', 'CHECKLIST', 'PHOTO_EVIDENCE', 'ORDER_TAKING', 'KITCHEN_OPERATIONS', 'FOOD_PREPARATION', 'REMAINING_FOOD', 'BILLING_RECONCILIATION', 'CUSTOM']).optional(),
+  operationalType: z.enum(['WRITTEN_INSTRUCTION', 'CHECKLIST', 'PHOTO_EVIDENCE', 'ORDER_TAKING', 'KITCHEN_OPERATIONS', 'FOOD_PREPARATION', 'REMAINING_FOOD', 'BILLING_RECONCILIATION', 'CUSTOM', 'SERVICE_SHIFT', 'STOCK_CHECK']).optional(),
   photoAllowed: z.boolean().optional(),
   photoRequired: z.boolean().optional(), requiredPhotoCount: z.number().int().min(1).max(10).optional(), approvalRequired: z.boolean().optional(),
   checklist: z.array(z.object({ label: z.string().trim().min(1).max(200), isRequired: z.boolean().default(true) })).max(50).optional(),
+  stockItems: z.array(z.object({ name: z.string().trim().min(1).max(160), unit: z.string().trim().min(1).max(20) })).min(1).max(500).optional(),
 };
 const assignmentSchema = z.object({
   ...taskFields, ...targets,
@@ -86,13 +88,58 @@ async function lockTask(tx: Prisma.TransactionClient, shopId: string, taskId: st
 }
 
 const pageInput = z.coerce.number().int().min(1).max(10000).default(1);
+const liveStatuses: TaskStatus[] = ['SCHEDULED','AVAILABLE','IN_PROGRESS','AWAITING_EVIDENCE'];
+function timingWhere(timing: string | undefined, now: Date): Prisma.TaskAssignmentWhereInput {
+  switch (timing) {
+    case 'FUTURE': return { status: { in: liveStatuses }, scheduledStart: { gt: now }, scheduledEnd: { gt: now } };
+    case 'ONGOING': return { status: { in: liveStatuses }, scheduledStart: { lte: now }, scheduledEnd: { gt: now } };
+    case 'OVERDUE': return { OR: [{ status: 'OVERDUE' }, { status: { in: liveStatuses }, operationalType: { not: 'SERVICE_SHIFT' }, scheduledEnd: { lte: now } }] };
+    case 'COMPLETED': return { OR: [{ status: 'COMPLETED' }, { status: { in: liveStatuses }, operationalType: 'SERVICE_SHIFT', scheduledEnd: { lte: now } }] };
+    case 'REVIEW': return { status: 'AWAITING_APPROVAL' };
+    case 'CANCELLED': return { status: { in: ['CANCELLED','REJECTED'] } };
+    default: return {};
+  }
+}
+// The Shops overview never needs checklist bodies, photo metadata or all historical tasks.
+const progressSelect = { id: true, title: true, status: true, operationalType: true, scheduledStart: true, scheduledEnd: true, members: { select: { status: true, userId: true } } } satisfies Prisma.TaskAssignmentSelect;
+tasksRouter.get('/:shopId/progress', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+  try {
+    const { shopId } = routeParams(req);
+    const { after, afterId, asOf } = z.object({ after: z.coerce.date().optional(), afterId: z.string().min(1).max(191).optional(), asOf: z.coerce.date().optional() }).parse(req.query);
+    if (Boolean(after) !== Boolean(afterId) || (after && !asOf)) throw new ApiError(400, 'Invalid task page', 'TASK_PAGE_INVALID');
+    const now = asOf ?? new Date();
+    const complete = timingWhere('COMPLETED', now);
+    const pending: Prisma.TaskAssignmentWhereInput = { shopId, status: { notIn: ['COMPLETED','CANCELLED','REJECTED'] }, NOT: complete };
+    const where: Prisma.TaskAssignmentWhereInput = { AND: [pending, ...(after && afterId ? [{ OR: [{ scheduledStart: { gt: after } }, { scheduledStart: after, id: { gt: afterId } }] }] : [])] };
+    const [rows, total, completed, pendingTotal] = await Promise.all([
+      prisma.taskAssignment.findMany({ where, select: progressSelect, orderBy: [{ scheduledStart: 'asc' }, { id: 'asc' }], take: 11 }),
+      after ? Promise.resolve(undefined) : prisma.taskAssignment.count({ where: { shopId } }),
+      after ? Promise.resolve(undefined) : prisma.taskAssignment.count({ where: { shopId, AND: [complete] } }),
+      after ? Promise.resolve(undefined) : prisma.taskAssignment.count({ where: pending }),
+    ]);
+    const items = rows.slice(0, 10), last = items.at(-1);
+    ok(res, { items, total, completed, pendingTotal, asOf: now.toISOString(), next: rows.length > 10 && last ? { after: last.scheduledStart.toISOString(), afterId: last.id } : null });
+  } catch (error) { next(error); }
+});
+
+tasksRouter.get('/:shopId/assignments/:taskId', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+  try {
+    const { shopId, taskId } = routeParams(req);
+    const task = await prisma.taskAssignment.findFirst({ where: { id: taskId, shopId }, include: taskInclude });
+    if (!task) throw new ApiError(404, 'Task not found', 'TASK_NOT_FOUND');
+    ok(res, task);
+  } catch (error) { next(error); }
+});
+
 tasksRouter.get('/:shopId/assignments', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
     const { shopId } = routeParams(req);
-    const { page, status, search } = z.object({ page: pageInput, status: z.enum(TaskStatus).optional(), search: z.string().trim().max(160).default('') }).parse(req.query);
-    const where = { shopId, status, ...(search ? { title: { contains: search } } : {}) };
+    const { page, status, timing, search, summary } = z.object({ page: pageInput, status: z.enum(TaskStatus).optional(), timing: z.enum(['FUTURE','ONGOING','OVERDUE','COMPLETED','REVIEW','CANCELLED']).optional(), search: z.string().trim().max(160).default(''), summary: z.literal('true').optional() }).parse(req.query);
+    const where: Prisma.TaskAssignmentWhereInput = { shopId, AND: [{ status }, timingWhere(timing, new Date()), ...(search ? [{ title: { contains: search } }] : [])] };
     const [items, total] = await Promise.all([
-      prisma.taskAssignment.findMany({ where, include: taskInclude, orderBy: [{ scheduledStart: 'desc' }, { id: 'desc' }], skip: (page - 1) * 20, take: 20 }),
+      summary === 'true'
+        ? prisma.taskAssignment.findMany({ where, select: { id: true, title: true, status: true, operationalType: true, scheduledStart: true, scheduledEnd: true }, orderBy: [{ scheduledStart: timing === 'FUTURE' ? 'asc' : 'desc' }, { id: 'desc' }], skip: (page - 1) * 20, take: 20 })
+        : prisma.taskAssignment.findMany({ where, include: taskInclude, orderBy: [{ scheduledStart: timing === 'FUTURE' ? 'asc' : 'desc' }, { id: 'desc' }], skip: (page - 1) * 20, take: 20 }),
       prisma.taskAssignment.count({ where }),
     ]);
     ok(res, { items, total, page, pages: Math.ceil(total / 20) });
@@ -104,18 +151,25 @@ tasksRouter.get('/:shopId/assignees', requireRole('MANAGER'), requireShop, async
     const { shopId } = routeParams(req);
     const { page, search } = z.object({ page: pageInput, search: z.string().trim().max(100).default('') }).parse(req.query);
     const where = { ...activeStaff, employeeAssignments: { some: { shopId } }, ...(search ? { fullName: { contains: search } } : {}) };
-    const [items, total] = await Promise.all([
+    const [items, total, branch] = await Promise.all([
       prisma.user.findMany({ where, select: { id: true, fullName: true, role: { select: { name: true } } }, orderBy: [{ fullName: 'asc' }, { id: 'asc' }], skip: (page - 1) * 20, take: 20 }),
       prisma.user.count({ where }),
+      prisma.shop.findUnique({where:{id:shopId},select:{timezone:true,settings:{select:{timezone:true}}}}),
     ]);
-    ok(res, { items, total, page, pages: Math.ceil(total / 20) });
+    ok(res, { items, total, page, pages: Math.ceil(total / 20), timezone: branch?.settings?.timezone ?? branch?.timezone ?? 'Asia/Kolkata' });
   } catch (error) { next(error); }
 });
 
 tasksRouter.get('/:shopId', requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
-    const tasks = await prisma.taskAssignment.findMany({ where: { shopId: params.shopId, ...(['ADMIN', 'MANAGER'].includes(req.auth!.role) ? {} : { members: { some: { userId: req.auth!.userId } } }) }, include: taskInclude, orderBy: { scheduledStart: 'asc' } });
+    const { start, end, summary } = z.object({ start: z.coerce.date().optional(), end: z.coerce.date().optional(), summary:z.literal('true').optional() }).parse(req.query);
+    if ((start && !end) || (!start && end) || (start && end && end <= start)) throw new ApiError(400, 'Choose a valid schedule range', 'TASK_TIME_RANGE');
+    const where:Prisma.TaskAssignmentWhereInput={shopId: params.shopId, ...(start && end ? { scheduledStart: { lt: end }, scheduledEnd: { gt: start } } : {}), ...(['ADMIN', 'MANAGER'].includes(req.auth!.role) ? {} : { members: { some: { userId: req.auth!.userId } } })};
+    const tasks = summary==='true'
+      ? await prisma.taskAssignment.findMany({where,select:{id:true,title:true,status:true,description:true,operationalType:true,scheduledStart:true,scheduledEnd:true},orderBy:{scheduledStart:'asc'}})
+      : await prisma.taskAssignment.findMany({where,include:taskInclude,orderBy:{scheduledStart:'asc'}});
+
     ok(res, tasks);
   } catch (error) { next(error); }
 });
@@ -131,11 +185,19 @@ tasksRouter.post('/:shopId', requireRole('MANAGER'), requireShop, async (req, re
       if (completionMode === 'INDIVIDUAL' && members.length !== 1) throw new ApiError(400, 'Individual assignments need one employee', 'TASK_ASSIGNMENT_SIZE');
       const groups = completionMode === 'INDIVIDUAL_COPIES' ? members.map((member) => [member]) : [members];
       const assignments = groups.map((group) => ({ id: randomUUID(), group }));
-      const base = { shopId, title: input.title, description: input.description, operationalType: input.operationalType, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode, priority: input.priority, photoAllowed: input.photoAllowed ?? input.photoRequired ?? false, photoRequired: input.photoRequired, requiredPhotoCount: input.photoRequired ? input.requiredPhotoCount ?? 1 : 0, approvalRequired: input.approvalRequired };
+      const base = { shopId, title: input.title, description: input.description, operationalType: input.operationalType, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode, priority: input.priority, photoAllowed: input.photoAllowed ?? input.photoRequired ?? false, photoRequired: input.photoRequired, requiredPhotoCount: input.photoRequired ? input.requiredPhotoCount ?? 1 : 0, approvalRequired: input.approvalRequired, stockItems: input.operationalType === 'STOCK_CHECK' ? input.stockItems ?? undefined : undefined };
       const checklist = checklistRows(input.checklist);
       await tx.taskAssignment.createMany({ data: assignments.map(({ id }) => ({ ...base, id })) });
       await tx.taskAssignmentMember.createMany({ data: assignments.flatMap(({ id, group }) => group.map((member) => ({ assignmentId: id, ...member }))) });
       if (checklist.length) await tx.taskChecklist.createMany({ data: assignments.flatMap(({ id }) => checklist.map((item) => ({ assignmentId: id, ...item }))) });
+      if (input.operationalType === 'STOCK_CHECK' && input.stockItems?.length) {
+        let category = await tx.inventoryCategory.findFirst({ where: { shopId, name: 'Stock check items' } });
+        if (!category) category = await tx.inventoryCategory.create({ data: { shopId, name: 'Stock check items' } });
+        for (const stockItem of input.stockItems) {
+          const existing = await tx.inventoryItem.findFirst({ where: { shopId, name: stockItem.name } });
+          if (!existing) await tx.inventoryItem.create({ data: { shopId, categoryId: category.id, name: stockItem.name, unit: stockItem.unit, quantity: '0', stockValue: '0', minimum: '0' } });
+        }
+      }
       const assignmentIds = assignments.map(({ id }) => id);
       await taskAudit(tx, req, 'TASK_CREATED', 'task', assignmentIds[0], { title: input.title, completionMode, assignmentIds, memberIds: members.map(({ userId }) => userId) });
       await taskChanged(tx, shopId, assignmentIds.length === 1 ? assignmentIds[0] : undefined);
@@ -161,6 +223,8 @@ tasksRouter.post('/:shopId/:taskId/complete', requireShop, async (req, res, next
       });
       if (!task) throw new ApiError(404, 'Task not found or not assigned to you', 'TASK_NOT_FOUND');
       const member = task.members.find((row) => row.userId === userId)!;
+      if (req.auth!.role === 'OUTLET' && task.operationalType === 'SERVICE_SHIFT') throw new ApiError(409, 'Service shifts end automatically', 'SERVICE_SHIFT_AUTO_COMPLETE');
+      if (['CANCELLED', 'REJECTED', 'AWAITING_APPROVAL', 'OVERDUE'].includes(member.status)) throw new ApiError(409, 'This assignment is closed', 'TASK_CLOSED');
       if (member.status === 'COMPLETED') return tx.taskAssignment.findUniqueOrThrow({ where: { id: task.id } });
       if (['COMPLETED', 'CANCELLED', 'REJECTED', 'AWAITING_APPROVAL'].includes(task.status)) throw new ApiError(409, 'Task is closed', 'TASK_CLOSED');
       const now = new Date();
@@ -189,15 +253,18 @@ tasksRouter.post('/:shopId/:taskId/complete', requireShop, async (req, res, next
 tasksRouter.patch('/:shopId/:taskId', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
     const { shopId, taskId } = routeParams(req);
-    const input = assignmentSchema.partial().parse(req.body);
+    const input = assignmentSchema.partial().extend({ upcomingOnly: z.literal(true).optional() }).parse(req.body);
     const updated = await prisma.$transaction(async (tx) => {
       const task = await lockTask(tx, shopId, taskId);
+      const upcomingOnly = req.auth!.role === 'MANAGER' || input.upcomingOnly;
+      if (upcomingOnly) assertUpcomingTaskMutable(task, new Date());
       if (!['SCHEDULED', 'AVAILABLE', 'OVERDUE'].includes(task.status) || task.actualStart || task.photoEvidence.length) {
         throw new ApiError(409, 'Tasks with recorded work cannot be edited', 'TASK_EDIT_STATE');
       }
       const scheduledStart = input.scheduledStart ?? task.scheduledStart;
       const scheduledEnd = input.scheduledEnd ?? task.scheduledEnd;
       checkWindow(scheduledStart, scheduledEnd);
+      if (upcomingOnly && scheduledStart <= new Date()) throw new ApiError(400, 'Choose a future start time', 'TASK_TIME_RANGE');
       const members = hasTargets(input) ? await taskMembers(tx, shopId, input) : null;
       const completionMode = input.completionMode ?? task.completionMode;
       if (completionMode !== 'COLLABORATIVE' && (members?.length ?? task.members.length) !== 1) throw new ApiError(400, 'An individual task needs one employee. Create a new set of copies to assign several employees.', 'TASK_ASSIGNMENT_SIZE');
@@ -210,7 +277,10 @@ tasksRouter.patch('/:shopId/:taskId', requireRole('MANAGER'), requireShop, async
         if (input.checklist.length) await tx.taskChecklist.createMany({ data: checklistRows(input.checklist).map((item) => ({ assignmentId: taskId, ...item })) });
       }
       const photoRequired = input.photoRequired ?? task.photoRequired;
-      const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { title: input.title, description: input.description, operationalType: input.operationalType, scheduledStart, scheduledEnd, completionMode, priority: input.priority, photoAllowed: input.photoAllowed ?? photoRequired, photoRequired, requiredPhotoCount: photoRequired ? input.requiredPhotoCount ?? Math.max(1, task.requiredPhotoCount) : 0, approvalRequired: input.approvalRequired }, include: taskInclude });
+      const stockItems = input.operationalType === 'STOCK_CHECK'
+        ? (input.stockItems ?? (Array.isArray(task.stockItems) ? task.stockItems : undefined)) as Prisma.InputJsonValue | undefined
+        : undefined;
+      const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { title: input.title, description: input.description, operationalType: input.operationalType, scheduledStart, scheduledEnd, completionMode, priority: input.priority, photoAllowed: input.photoAllowed ?? (input.photoRequired === undefined ? task.photoAllowed : photoRequired), photoRequired, requiredPhotoCount: photoRequired ? input.requiredPhotoCount ?? Math.max(1, task.requiredPhotoCount) : 0, approvalRequired: input.approvalRequired, stockItems }, include: taskInclude });
       await taskAudit(tx, req, 'TASK_UPDATED', 'task', taskId, JSON.parse(JSON.stringify(value)), JSON.parse(JSON.stringify(task)));
       await taskChanged(tx, shopId, taskId);
       return value;
@@ -222,9 +292,11 @@ tasksRouter.patch('/:shopId/:taskId', requireRole('MANAGER'), requireShop, async
 tasksRouter.post('/:shopId/:taskId/cancel', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
     const { shopId, taskId } = routeParams(req);
-    const input = z.object({ reason: z.string().trim().min(3).max(300) }).parse(req.body);
+    const input = z.object({ reason: z.string().trim().min(3).max(300), upcomingOnly: z.literal(true).optional() }).parse(req.body);
     const updated = await prisma.$transaction(async (tx) => {
       const task = await lockTask(tx, shopId, taskId);
+      const upcomingOnly = req.auth!.role === 'MANAGER' || input.upcomingOnly;
+      if (upcomingOnly) assertUpcomingTaskMutable(task, new Date());
       if (['COMPLETED', 'REJECTED', 'CANCELLED'].includes(task.status)) throw new ApiError(409, 'This task is closed', 'TASK_CLOSED');
       const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { status: 'CANCELLED' } });
       await taskAudit(tx, req, 'TASK_CANCELLED', 'task', taskId, { status: value.status }, { status: task.status }, input.reason);
@@ -302,7 +374,7 @@ async function lockTemplate(tx: Prisma.TransactionClient, shopId: string, templa
   return template;
 }
 
-tasksRouter.get('/:shopId/templates', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+tasksRouter.get('/:shopId/templates', requireRole('MANAGER', 'WAITER', 'CASHIER', 'KITCHEN_STAFF', 'OUTLET'), requireShop, async (req, res, next) => {
   try {
     const { shopId } = routeParams(req);
     ok(res, await prisma.taskTemplate.findMany({ where: { shopId, active: req.query.archived !== 'true' }, include: templateInclude, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] }));

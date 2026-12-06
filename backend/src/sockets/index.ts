@@ -1,3 +1,4 @@
+import { prisma } from '../config/database.js';
 import type { Server, Socket } from 'socket.io';
 import type { RoleName } from '@prisma/client';
 import { allowsBranchPermission, canAccessShop } from '../middleware/auth.js';
@@ -12,6 +13,7 @@ async function authorize(socket: Socket, shopId?: string) {
   }
   if (shopId && !await canAccessShop(session.userId, session.user.role.name, shopId)) {
     await socket.leave(`shop:${shopId}`);
+    socket.data.shopIds?.delete(shopId);
     if (socket.data.shopId === shopId) socket.data.shopId = undefined;
     socket.emit('shop:revoked', { shopId });
     return null;
@@ -37,17 +39,45 @@ export function initializeSockets(io: Server) {
   });
 
   io.on('connection', (socket) => {
-    const check = setInterval(() => { void authorize(socket, socket.data.shopId).catch(() => socket.disconnect(true)); }, 15000);
+    socket.data.shopIds = new Set<string>();
+    let checking = false;
+    const check = setInterval(() => {
+      if (checking) return;
+      checking = true;
+      void (async () => {
+        const session = await authorize(socket);
+        if (!session || !socket.connected) return;
+        const shopIds = [...socket.data.shopIds] as string[];
+        if (!shopIds.length || session.user.role.name === 'ADMIN') return;
+        const where = { userId: session.userId, shopId: { in: shopIds }, shop: { active: true, archivedAt: null } };
+        const allowed = session.user.role.name === 'MANAGER'
+          ? await prisma.managerShopAssignment.findMany({ where, select: { shopId: true } })
+          : await prisma.employeeShopAssignment.findMany({ where, select: { shopId: true } });
+        const authorized = new Set(allowed.map(row => row.shopId));
+        for (const shopId of shopIds) if (!authorized.has(shopId) && socket.data.shopIds.has(shopId)) {
+          await socket.leave(`shop:${shopId}`); socket.data.shopIds.delete(shopId);
+          if (socket.data.shopId === shopId) socket.data.shopId = undefined;
+          socket.emit('shop:revoked', { shopId });
+        }
+      })().catch(() => socket.disconnect(true)).finally(() => { checking = false; });
+    }, 15000);
     check.unref();
     socket.on('disconnect', () => clearInterval(check));
     socket.on('shop.subscribe', async (payload: unknown, reply: unknown) => {
       const acknowledge = typeof reply === 'function' ? reply : () => {};
       try {
-        const shopId = (payload as { shopId?: unknown } | null)?.shopId;
-        if (typeof shopId !== 'string' || !shopId || shopId.length > 191 || !await authorize(socket, shopId)) return acknowledge({ ok: false });
-        if (socket.data.shopId) await socket.leave(`shop:${socket.data.shopId}`);
+        const requested = payload as { shopId?: unknown; multi?: unknown } | null;
+        const shopId = requested?.shopId;
+        if (typeof shopId !== 'string' || !shopId || shopId.length > 191 || !await authorize(socket, shopId) || !socket.connected) return acknowledge({ ok: false });
+        // Preserve single-room subscriptions for existing screens. Only managers' multi-room dashboards opt in.
+        if (requested?.multi !== true) {
+          for (const id of socket.data.shopIds as Set<string>) if (id !== shopId) {
+            await socket.leave(`shop:${id}`); socket.data.shopIds.delete(id);
+          }
+        } else if (socket.data.shopIds.size >= 100 && !socket.data.shopIds.has(shopId)) return acknowledge({ ok: false });
         await socket.join(`shop:${shopId}`);
         socket.data.shopId = shopId;
+        socket.data.shopIds.add(shopId);
         acknowledge({ ok: true });
       } catch { acknowledge({ ok: false }); }
     });

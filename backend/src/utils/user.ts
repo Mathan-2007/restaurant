@@ -16,10 +16,10 @@ export function assignedShopIds(user: UserAssignments) {
   return (user.role.name === 'MANAGER' ? user.managerAssignments : user.employeeAssignments).map(({ shopId }) => shopId);
 }
 
-export async function validateUserShops(tx: Prisma.TransactionClient, role: RoleName, shopIds: string[]) {
+export async function validateUserShops(tx: Prisma.TransactionClient, role: RoleName, shopIds: string[], allowUnassigned = false) {
   if (new Set(shopIds).size !== shopIds.length) throw new ApiError(400, 'Duplicate branch assignment', 'INVALID_BRANCH_ASSIGNMENT');
   if (role === 'ADMIN' && shopIds.length) throw new ApiError(400, 'Administrators have global branch access', 'INVALID_BRANCH_ASSIGNMENT');
-  if (role !== 'ADMIN' && role !== 'MANAGER' && shopIds.length !== 1) {
+  if (role !== 'ADMIN' && role !== 'MANAGER' && shopIds.length !== 1 && !(allowUnassigned && shopIds.length === 0)) {
     throw new ApiError(400, 'Operational employees require exactly one branch', 'INVALID_BRANCH_ASSIGNMENT');
   }
   if (shopIds.length && await tx.shop.count({ where: { id: { in: shopIds } } }) !== shopIds.length) {

@@ -14,17 +14,23 @@ kitchenRouter.use(requireAuth, requireRole('KITCHEN_STAFF', 'MANAGER'));
 kitchenRouter.get('/:shopId/tickets', requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
+    if (req.auth!.role === 'KITCHEN_STAFF') {
+      const active = await activeKitchenTask(prisma, params.shopId, req.auth!.userId, new Date());
+      if (!active) throw new ApiError(403, 'Kitchen access requires an active kitchen service task', 'KITCHEN_SERVICE_REQUIRED');
+    }
     const tickets = await prisma.kitchenTicket.findMany({ where: { shopId: params.shopId }, include: { order: { include: { items: true, createdBy: { select: { fullName: true } } } }, items: true }, orderBy: { createdAt: 'desc' }, take: 100 });
     ok(res, tickets);
   } catch (error) { next(error); }
 });
 
-kitchenRouter.post('/:shopId/tickets/:ticketId/status', requireShop, async (req, res, next) => {
+kitchenRouter.post('/:shopId/tickets/:ticketId/status', requireRole('KITCHEN_STAFF'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const input = z.object({ status: z.enum(['ACCEPTED', 'PREPARING', 'READY']) }).parse(req.body);
     const ticket = await prisma.kitchenTicket.findFirst({ where: { id: params.ticketId, shopId: params.shopId } });
     if (!ticket) throw new ApiError(404, 'Kitchen ticket not found', 'TICKET_NOT_FOUND');
+    const active = await activeKitchenTask(prisma, params.shopId, req.auth!.userId, new Date());
+    if (!active) throw new ApiError(403, 'Kitchen access requires an active kitchen service task', 'KITCHEN_SERVICE_REQUIRED');
     const updated = await prisma.$transaction(async (tx) => {
       await lockOrder(tx, ticket.shopId, ticket.orderId);
       const [order, latest] = await Promise.all([
@@ -51,12 +57,14 @@ kitchenRouter.post('/:shopId/tickets/:ticketId/status', requireShop, async (req,
   } catch (error) { next(error); }
 });
 
-kitchenRouter.post('/:shopId/tickets/:ticketId/items/:itemId/ready', requireShop, async (req, res, next) => {
+kitchenRouter.post('/:shopId/tickets/:ticketId/items/:itemId/ready', requireRole('KITCHEN_STAFF'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const { shopId, ticketId, itemId } = params;
     const ticket = await prisma.kitchenTicket.findFirst({ where: { id: ticketId, shopId }, select: { orderId: true } });
     if (!ticket) throw new ApiError(404, 'Kitchen ticket not found', 'TICKET_NOT_FOUND');
+    const active = await activeKitchenTask(prisma, shopId, req.auth!.userId, new Date());
+    if (!active) throw new ApiError(403, 'Kitchen access requires an active kitchen service task', 'KITCHEN_SERVICE_REQUIRED');
     const updated = await prisma.$transaction(async (tx) => {
       await lockOrder(tx, shopId, ticket.orderId);
       const order = await tx.order.findUniqueOrThrow({ where: { id: ticket.orderId } });
@@ -83,9 +91,11 @@ kitchenRouter.post('/:shopId/tickets/:ticketId/items/:itemId/ready', requireShop
   } catch (error) { next(error); }
 });
 
-kitchenRouter.post('/:shopId/tickets/:ticketId/print', requireShop, async (req, res, next) => {
+kitchenRouter.post('/:shopId/tickets/:ticketId/print', requireRole('KITCHEN_STAFF'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
+    const active = await activeKitchenTask(prisma, params.shopId, req.auth!.userId, new Date());
+    if (!active) throw new ApiError(403, 'Kitchen access requires an active kitchen service task', 'KITCHEN_SERVICE_REQUIRED');
     const ticket = await prisma.kitchenTicket.findFirst({ where: { id: params.ticketId, shopId: params.shopId, order: { shopId: params.shopId } }, include: { order: { select: { orderNumber: true, type: true } }, items: true } });
     if (!ticket) throw new ApiError(404, 'Kitchen ticket not found', 'TICKET_NOT_FOUND');
     const job = await prisma.$transaction(async (tx) => {
@@ -114,7 +124,7 @@ kitchenRouter.get('/:shopId/print-jobs', requireShop, async (req, res, next) => 
   } catch (error) { next(error); }
 });
 
-kitchenRouter.post('/:shopId/print-jobs/:jobId/retry', requireShop, async (req, res, next) => {
+kitchenRouter.post('/:shopId/print-jobs/:jobId/retry', requireRole('KITCHEN_STAFF'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const { shopId, jobId } = params;
@@ -126,3 +136,38 @@ kitchenRouter.post('/:shopId/print-jobs/:jobId/retry', requireShop, async (req, 
     ok(res, { queued: true });
   } catch (error) { next(error); }
 });
+
+kitchenRouter.post('/:shopId/tickets/:ticketId/acknowledge', requireRole('KITCHEN_STAFF'), requireShop, async (req, res, next) => {
+  try {
+    const params = routeParams(req);
+    const input = z.object({ revisionNumber: z.number().int().positive() }).strict().parse(req.body);
+    const active = await activeKitchenTask(prisma, params.shopId, req.auth!.userId, new Date());
+    if (!active) throw new ApiError(403, 'Kitchen access requires an active kitchen service task', 'KITCHEN_SERVICE_REQUIRED');
+    const acknowledged = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM KitchenTicket WHERE id = ${params.ticketId} AND shopId = ${params.shopId} FOR UPDATE`;
+      const ticket = await tx.kitchenTicket.findFirst({ where: { id: params.ticketId, shopId: params.shopId }, include: { order: { select: { id: true, version: true } } } });
+      if (!ticket) throw new ApiError(404, 'Kitchen ticket not found', 'TICKET_NOT_FOUND');
+      if (input.revisionNumber !== ticket.revisionNumber || input.revisionNumber !== ticket.order.version) throw new ApiError(409, 'This revision is outdated', 'KITCHEN_REVISION_OUTDATED');
+      if (ticket.acknowledgedRevision === input.revisionNumber) return ticket;
+      const value = await tx.kitchenTicket.update({ where: { id: ticket.id }, data: { status: ticket.status === 'EDITED' ? 'ACCEPTED' : ticket.status, acknowledgedRevision: input.revisionNumber, acknowledgedById: req.auth!.userId, acknowledgedAt: new Date() } });
+      await tx.auditLog.create({ data: { shopId: params.shopId, actorId: req.auth!.userId, module: 'KITCHEN', action: 'KITCHEN_REVISION_ACKNOWLEDGED', resourceType: 'kitchen_ticket', resourceId: ticket.id, requestId: String(req.headers['x-request-id']), afterJson: { revisionNumber: input.revisionNumber } } });
+      await tx.outboxEvent.create({ data: { type: 'kitchen.revision.acknowledged', payload: { shopId: params.shopId, ticketId: ticket.id, orderId: ticket.orderId, revisionNumber: input.revisionNumber } } });
+      return value;
+    });
+    ok(res, acknowledged);
+  } catch (error) { next(error); }
+});
+
+async function activeKitchenTask(tx: any, shopId: string, userId: string, now: Date) {
+  return tx.taskAssignment.findFirst({
+    where: {
+      shopId,
+      operationalType: { in: ['KITCHEN_OPERATIONS', 'SERVICE_SHIFT'] },
+      status: { in: ['SCHEDULED', 'AVAILABLE', 'IN_PROGRESS'] },
+      scheduledStart: { lte: now },
+      scheduledEnd: { gt: now },
+      members: { some: { userId, status: { in: ['SCHEDULED', 'AVAILABLE', 'IN_PROGRESS'] } } },
+    },
+    select: { id: true },
+  });
+}

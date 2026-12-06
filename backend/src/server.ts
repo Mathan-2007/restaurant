@@ -6,6 +6,7 @@ import { logger } from './config/logger.js';
 import { prisma } from './config/database.js';
 import { initializeSockets, publishShopEvent } from './sockets/index.js';
 import { generateRecurringTasks } from './jobs/recurringTasks.js';
+import { completeEndedServiceShifts } from './jobs/serviceShifts.js';
 import { processPrintQueue } from './jobs/printWorker.js';
 import { runTrackedWorker } from './jobs/workerHealth.js';
 
@@ -17,30 +18,32 @@ const io = new SocketServer(server, {
 });
 initializeSockets(io);
 
-server.listen(env.PORT, env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1', () => logger.info({ port: env.PORT }, 'Restaurant management API listening'));
+server.listen(env.PORT, '0.0.0.0', () => logger.info({ port: env.PORT, host: '0.0.0.0' }, 'Restaurant management API listening'));
 
 let generatingTasks = false;
 async function runTaskSchedules() {
   if (generatingTasks) return;
   generatingTasks = true;
-  try { await runTrackedWorker('recurringTasks', generateRecurringTasks); }
+  try { await runTrackedWorker('recurringTasks', async () => { await generateRecurringTasks(); await completeEndedServiceShifts(); }); }
   catch (error) { logger.error({ error }, 'Recurring task generation failed'); }
   finally { generatingTasks = false; }
 }
 const recurringTimer = setInterval(() => { void runTaskSchedules(); }, 60_000);
 void runTaskSchedules();
 let printing = false;
+let printRetryAt = 0;
 async function runPrintQueue() {
-  if (printing) return;
+  if (printing || Date.now()<printRetryAt) return;
   printing = true;
   try { await runTrackedWorker('printQueue', processPrintQueue); }
-  catch (error) { logger.error({ error }, 'Print queue processing failed'); }
+  catch (error) { printRetryAt=Date.now()+60000; logger.error({ error }, 'Print queue processing failed'); }
   finally { printing = false; }
 }
 const printTimer = setInterval(() => { void runPrintQueue(); }, 15 * 1000);
 let delivering = false;
+let outboxRetryAt = 0;
 const outboxTimer = setInterval(async () => {
-  if (delivering) return;
+  if (delivering || Date.now()<outboxRetryAt) return;
   delivering = true;
   try {
     await runTrackedWorker('liveEvents', async () => {
@@ -56,7 +59,7 @@ const outboxTimer = setInterval(async () => {
         }
       }
     });
-  } catch (error) { logger.error({ error }, 'Outbox delivery failed'); }
+  } catch (error) { outboxRetryAt=Date.now()+30000; logger.error({ error }, 'Outbox delivery failed'); }
   finally { delivering = false; }
 }, 5 * 1000);
 

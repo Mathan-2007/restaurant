@@ -17,7 +17,7 @@ import { accounts, journal, zero } from '../accounting/journal.js';
 export const paymentsRouter = Router();
 paymentsRouter.use(requireAuth);
 
-const cashierAccess = requireRole('CASHIER', 'MANAGER');
+const cashierAccess = requireRole('CASHIER');
 const reference = z.string().trim().min(1).max(191);
 const paymentSchema = z.object({
   methodCode: z.enum(['CASH', 'UPI', 'CARD', 'OTHER', 'SPLIT']),
@@ -60,7 +60,7 @@ async function getInvoice(tx: Prisma.TransactionClient, order: Order) {
     } });
 }
 
-paymentsRouter.post('/:shopId/:orderId/request', requireRole('WAITER', 'MANAGER'), requireShop, async (req, res, next) => {
+paymentsRouter.post('/:shopId/:orderId/request', requireRole('WAITER'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const { shopId, orderId } = params;
@@ -194,6 +194,7 @@ paymentsRouter.post('/:shopId/:orderId/pay', cashierAccess, requireShop, async (
         const totals = await paymentTotals(tx, order);
         return { invoice, payment: paymentReceipt(existing), ...printableBalance(totals), change: existing.changeAmount?.toFixed(2) ?? null };
       }
+      await requireActiveCashierShift(tx, shopId, actorId, new Date());
       const before = await paymentTotals(tx, order);
       const canFreeSettle = order.total.isZero() && !await tx.payment.count({ where: { shopId, orderId, status: { in: [...collectedStatuses] } } });
       if ((!before.outstanding.gt(0) && !canFreeSettle) || ['PAID', 'COMPLETED'].includes(order.status)) {
@@ -282,4 +283,68 @@ paymentsRouter.get('/:shopId/invoices', requireRole('CASHIER', 'MANAGER', 'WAITE
     ]);
     ok(res, { items, pagination: { page, limit, total, pages: Math.ceil(total / limit) } });
   } catch (error) { next(error); }
+});
+
+async function requireActiveCashierShift(tx: Prisma.TransactionClient, shopId: string, userId: string, now: Date) {
+  const assignments = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT a.id FROM TaskAssignment a
+    INNER JOIN TaskAssignmentMember m ON m.assignmentId = a.id
+    WHERE a.shopId = ${shopId}
+      AND a.operationalType IN ('ORDER_TAKING', 'SERVICE_SHIFT')
+      AND a.status IN ('SCHEDULED', 'AVAILABLE', 'IN_PROGRESS')
+      AND a.scheduledStart <= ${now} AND a.scheduledEnd > ${now}
+      AND m.userId = ${userId} AND m.status IN ('SCHEDULED', 'AVAILABLE', 'IN_PROGRESS')
+    LIMIT 1 FOR UPDATE`;
+  if (!assignments.length) throw new ApiError(403, 'You need an active cashier service shift', 'CASHIER_SHIFT_REQUIRED');
+}
+
+paymentsRouter.post('/:shopId/:orderId/complete-bill', cashierAccess, requireShop, async (req, res, next) => {
+  try {
+    const { shopId, orderId } = routeParams(req);
+    const actorId = req.auth!.userId;
+    const key = requestKey(req.headers['idempotency-key']);
+    const result = await prisma.$transaction(async (tx) => {
+      await lockCashier(tx, actorId);
+      await lockOrder(tx, shopId, orderId);
+      const order = await tx.order.findFirst({ where: { id: orderId, shopId }, include: { items: true } });
+      if (!order) throw new ApiError(404, 'Order not found', 'ORDER_NOT_FOUND');
+      if (order.type !== 'DINE_IN') throw new ApiError(409, 'Direct completion is available for dine-in orders', 'ORDER_TYPE_NOT_BILLABLE');
+      const existing = await tx.payment.findUnique({ where: { idempotencyKey: key } });
+      if (existing) {
+        if (existing.shopId !== shopId || existing.orderId !== orderId || existing.confirmedById !== actorId || existing.requestHash !== fingerprint({ directBill: true, orderId, shopId })) {
+          throw new ApiError(409, 'Idempotency key has already been used', 'IDEMPOTENCY_CONFLICT');
+        }
+        const invoice = await tx.invoice.findFirst({ where: { shopId, orderId }, orderBy: { createdAt: 'asc' } });
+        return { invoice, payment: paymentReceipt(existing), authoritativeAmount: existing.amount.toFixed(2), completed: true };
+      }
+      await requireActiveCashierShift(tx, shopId, actorId, new Date());
+      if (!['SERVED', 'AWAITING_PAYMENT'].includes(order.status)) throw new ApiError(409, 'Order is not eligible for bill completion', 'ORDER_NOT_BILLABLE');
+      const totals = await paymentTotals(tx, order);
+      const invoice = await getInvoice(tx, order);
+      if (!invoice.total.eq(order.total)) throw new ApiError(409, 'Invoice does not match this order', 'INVOICE_TOTAL_MISMATCH');
+      if (totals.outstanding.isZero()) {
+        const payment = await tx.payment.create({ data: {
+          shopId, orderId, invoiceId: invoice.id, amount: totals.outstanding,
+          status: 'SUCCEEDED', methodCode: 'MANUAL', idempotencyKey: key,
+          confirmedById: actorId, verification: 'MANUAL', requestHash: fingerprint({ directBill: true, orderId, shopId }),
+        } });
+        await journal(tx, { shopId, date: payment.createdAt, kind: 'COLLECTION', sourceId: payment.id, actorId }, [
+          { account: accounts.cash, debit: payment.amount }, { account: accounts.deposits, credit: payment.amount },
+        ]);
+        await tx.order.update({ where: { id: order.id }, data: { status: 'COMPLETED', confirmedTotal: totals.collected.plus(payment.amount) } });
+        await tx.orderStatusHistory.create({ data: { orderId, status: 'COMPLETED', changedById: actorId } });
+        await recognizeSale(tx, order, actorId, payment.createdAt);
+        await finishTableSession(tx, order.tableSessionId, shopId);
+        await tx.outboxEvent.create({ data: { type: 'payment.completed', payload: { shopId, orderId, invoiceId: invoice.id, paymentId: payment.id } } });
+        await tx.notification.create({ data: { shopId, type: 'PAYMENT_COMPLETED', title: 'Payment completed', body: `Order ${order.orderNumber} was completed by the cashier` } });
+        await tx.auditLog.create({ data: { shopId, actorId, module: 'PAYMENTS', action: 'PAYMENT_CONFIRMED_MANUALLY', resourceType: 'payment', resourceId: payment.id, requestId: String(req.headers['x-request-id']), afterJson: { amount: payment.amount.toFixed(2), method: 'MANUAL', invoiceId: invoice.id } } });
+        return { invoice, payment: paymentReceipt(payment), authoritativeAmount: payment.amount.toFixed(2), completed: true };
+      }
+      throw new ApiError(409, 'The invoice is not settled', 'PAYMENT_DUPLICATE');
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    ok(res, result);
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return next(new ApiError(409, 'Bill completion was recorded concurrently', 'PAYMENT_CONFLICT'));
+    next(error);
+  }
 });

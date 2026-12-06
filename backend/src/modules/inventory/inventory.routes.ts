@@ -59,24 +59,15 @@ inventoryRouter.post('/:shopId/items/:itemId/adjust', requireRole('MANAGER', 'KI
   } catch (error) { next(error); }
 });
 
-for (const isOpen of [true, false]) {
-  inventoryRouter.post(isOpen ? '/:shopId/open' : '/:shopId/close', requireRole('MANAGER'), requireShop, async (req, res, next) => {
-    try {
-    const params = routeParams(req);
-      const shopId = params.shopId;
-      await prisma.$transaction(async (tx) => {
-        await tx.$queryRaw`SELECT id FROM Shop WHERE id = ${shopId} FOR UPDATE`;
-        const shop = await tx.shop.findFirst({ where: { id: shopId, active: true, archivedAt: null }, select: { isOpen: true } });
-        if (!shop) throw new ApiError(404, 'Active branch not found', 'BRANCH_NOT_FOUND');
-        if (shop.isOpen === isOpen) return;
-        if (!isOpen && await tx.order.count({ where: { shopId, status: { notIn: ['PAID', 'COMPLETED', 'CANCELLED', 'DRAFT'] } } })) {
-          throw new ApiError(409, 'Cannot close while unresolved orders remain', 'UNRESOLVED_ORDERS');
-        }
-        await tx.shop.update({ where: { id: shopId }, data: { isOpen } });
-        await tx.auditLog.create({ data: { shopId, actorId: req.auth!.userId, module: 'INVENTORY', action: isOpen ? 'SHOP_OPENED' : 'SHOP_CLOSED', resourceType: 'shop', resourceId: shopId, requestId: String(req.headers['x-request-id']), beforeJson: { isOpen: shop.isOpen }, afterJson: { isOpen } } });
-        await tx.outboxEvent.create({ data: { type: 'shop.status.changed', payload: { shopId, isOpen } } });
-      });
-      ok(res, { isOpen });
-    } catch (error) { next(error); }
-  });
-}
+// Retain legacy endpoints for older clients; active shops cannot be closed.
+inventoryRouter.post('/:shopId/open', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+  try {
+    const { shopId } = routeParams(req);
+    const shop = await prisma.shop.findFirst({ where: { id: shopId, active: true, archivedAt: null } });
+    if (!shop) throw new ApiError(404, 'Active branch not found', 'BRANCH_NOT_FOUND');
+    ok(res, { isOpen: true });
+  } catch (error) { next(error); }
+});
+inventoryRouter.post('/:shopId/close', requireRole('MANAGER'), requireShop, (_req, _res, next) => {
+  next(new ApiError(409, 'Active shops remain open. Only an administrator can archive a shop.', 'SHOP_ALWAYS_OPEN'));
+});

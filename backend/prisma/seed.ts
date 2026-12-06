@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import argon2 from 'argon2';
 import { PrismaClient, RoleName, EmployeeStatus, OrderType, OrderStatus, TableStatus } from '@prisma/client';
+import { defaultRolePermissions, permissionActions, permissionModules } from '../src/config/permissions.js';
 
 const prisma = new PrismaClient();
 
@@ -136,10 +137,15 @@ async function main() {
     }
   }
 
-  for (const roleName of ['MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF'] as const) {
-    for (const module of ['ORDERS', 'TASKS', 'MENU', 'INVENTORY', 'PAYMENTS', 'KITCHEN', 'USERS', 'REPORTS']) {
-      for (const action of ['VIEW', 'CREATE', 'UPDATE', 'APPROVE']) {
-        await prisma.permission.upsert({ where: { roleName_module_action: { roleName, module, action } }, update: {}, create: { roleName, module, action, allowed: roleName === 'MANAGER' || action === 'VIEW' } });
+  for (const roleName of ['ADMIN', 'MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF'] as const) {
+    for (const module of permissionModules) {
+      for (const action of permissionActions) {
+        const allowed = roleName === 'ADMIN' || defaultRolePermissions[roleName]?.[module]?.[action] === true;
+        await prisma.permission.upsert({
+          where: { roleName_module_action: { roleName, module, action } },
+          update: { allowed, enforced: true },
+          create: { roleName, module, action, allowed, enforced: true },
+        });
       }
     }
   }

@@ -110,6 +110,9 @@ async function drainPrintQueue() {
       const result = await prisma.printJob.updateMany({
         where: claim, data: { status, claimedAt: null, bridgeAcknowledgedAt: acknowledgedAt, deliveredAt: acknowledgedAt, lastError: null },
       });
+      if (result.count) {
+        await prisma.outboxEvent.create({ data: { type: 'print.status.changed', payload: { shopId: job.shopId, ticketId: job.ticketId, jobId: job.id, status } } });
+      }
       processed += result.count;
     } catch (error) {
       await prisma.printJob.updateMany({

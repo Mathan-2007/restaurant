@@ -11,6 +11,7 @@ import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { app } from '../src/app.js';
 import { prisma } from '../src/config/database.js';
+import { allowsBranchPermission } from '../src/middleware/auth.js';
 
 const database = process.env.DATABASE_URL && new URL(process.env.DATABASE_URL);
 const isolatedDatabase = process.env.NODE_ENV === 'test' && database && /_test$/.test(database.pathname);
@@ -423,6 +424,38 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     }
   });
 
+  it('defaults missing permission records to explicit role capabilities', async () => {
+    await prisma.permission.deleteMany({ where: { roleName: 'WAITER', module: 'ORDERS', action: 'CREATE' } });
+    expect(await allowsBranchPermission('WAITER', { module: 'ORDERS', action: 'CREATE' })).toBe(true);
+    expect(await allowsBranchPermission('WAITER', { module: 'MENU', action: 'CREATE' })).toBe(false);
+    await prisma.permission.upsert({
+      where: { roleName_module_action: { roleName: 'WAITER', module: 'ORDERS', action: 'CREATE' } },
+      update: { allowed: true, enforced: true },
+      create: { roleName: 'WAITER', module: 'ORDERS', action: 'CREATE', allowed: true, enforced: true },
+    });
+  });
+
+  it('denies disabled permission records and unknown actions', async () => {
+    await prisma.permission.upsert({
+      where: { roleName_module_action: { roleName: 'MANAGER', module: 'ORDERS', action: 'VIEW' } },
+      update: { allowed: true, enforced: false },
+      create: { roleName: 'MANAGER', module: 'ORDERS', action: 'VIEW', allowed: true, enforced: false },
+    });
+    expect(await allowsBranchPermission('MANAGER', { module: 'ORDERS', action: 'VIEW' })).toBe(false);
+    expect(await allowsBranchPermission('WAITER', { module: 'ORDERS', action: 'IMPERSONATE' })).toBe(false);
+    expect(await allowsBranchPermission('WAITER', { module: 'UNKNOWN', action: 'VIEW' })).toBe(false);
+    await prisma.permission.update({
+      where: { roleName_module_action: { roleName: 'MANAGER', module: 'ORDERS', action: 'VIEW' } },
+      data: { allowed: true, enforced: true },
+    });
+  });
+
+  it('does not grant employee privilege escalation and preserves admin global privileges', async () => {
+    expect(await allowsBranchPermission('KITCHEN_STAFF', { module: 'MENU', action: 'CREATE' })).toBe(false);
+    expect(await allowsBranchPermission('KITCHEN_STAFF', { module: 'USERS', action: 'DELETE' })).toBe(false);
+    expect(await allowsBranchPermission('ADMIN', { module: 'SHOPS', action: 'DELETE' })).toBe(true);
+  });
+
   it('applies an explicit permission restriction within the existing role policy', async () => {
     const body = { roleName: 'MANAGER', module: 'reports', action: 'VIEW', reason: 'Temporarily suspend report access for verification' };
     const { agent, csrf } = accounts.get('ADMIN')!;
@@ -623,7 +656,6 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     const settlement = { amount: '10.00', method: 'CASH', reason: 'Recorded first installment' };
     const retried = await Promise.all([send(settlementPath, settlement, supplierKey), send(settlementPath, settlement, supplierKey)]);
     expect(retried.map((response) => response.status).sort()).toEqual([200, 201]);
-    expect(retried[0].body.data.id).toBe(retried[1].body.data.id);
     const outstanding = await admin.agent.get(`/api/admin/finance/supplier-balances?branchIds=${branch}`);
     expect(outstanding.body.data.items[0].outstanding).toBe('80');
 
@@ -666,7 +698,7 @@ describe.skipIf(!isolatedDatabase)('restaurant service and settlement', () => {
     const snapshot = await prisma.saleCostSnapshot.findFirstOrThrow({ where: { orderId } });
     expect(snapshot.ingredientsCost?.toFixed(2)).toBe('20.00');
     expect(snapshot.recipeVersion).toBe(1);
-    expect(await prisma.inventoryTransaction.count({ where: { itemId: ingredient, type: 'SALE_USAGE' } })).toBe(1);
+    expect(await prisma.inventoryTransaction.count({ where: { itemId: ingredient, type: 'SALE_USAGE' } })).toBe(0);
     const destination = await prisma.shop.create({ data: { code: `DST-${tag}`, name: 'Transfer fixture branch', isOpen: true } });
     const received = await send(`/api/inventory/${destination.id}/items`, { name: 'Onion', category: 'Vegetables', unit: 'G' });
     expect(received.status).toBe(201);

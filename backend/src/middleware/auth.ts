@@ -4,6 +4,7 @@ import { prisma } from '../config/database.js';
 import { ApiError } from '../utils/api.js';
 import { findActiveSession } from '../utils/session.js';
 import { sessionTokenFromRequest } from '../utils/session.js';
+import { defaultPermission, isKnownPermission, permissionActions, permissionModules } from '../config/permissions.js';
 
 function authorizeSession(allowPasswordChange: boolean): RequestHandler {
   return async (req, _res, next) => {
@@ -30,9 +31,6 @@ export function requireRole(...roles: RoleName[]): RequestHandler {
   };
 }
 
-export const permissionModules = ['ORDERS', 'TASKS', 'MENU', 'INVENTORY', 'PAYMENTS', 'KITCHEN', 'USERS', 'REPORTS', 'SHOPS', 'OPERATIONS', 'NOTIFICATIONS'] as const;
-export const permissionActions = ['VIEW', 'CREATE', 'UPDATE', 'DELETE', 'APPROVE', 'EXPORT'] as const;
-
 function branchPermission(baseUrl: string, route: string, method: string) {
   const segment = baseUrl.split('/').filter(Boolean).at(-1)?.toUpperCase();
   let module = segment === 'EMPLOYEES' ? 'USERS' : segment;
@@ -47,18 +45,20 @@ function branchPermission(baseUrl: string, route: string, method: string) {
     : ['GET', 'HEAD'].includes(method) ? 'VIEW'
       : method === 'DELETE' ? 'DELETE'
         : /approve|reject|remaining-food.*\/review/.test(route) ? 'APPROVE'
-          : method === 'POST' && !/status|complete|cleaned|cancel|read|reset-password|close|transfer|availability|adjust/.test(route) ? 'CREATE'
+          : method === 'POST' && !/status|complete|cleaned|cancel|read|reset-password|close|transfer|availability|adjust|\/photo$|\/stock-check$/.test(route) ? 'CREATE'
             : 'UPDATE';
   return { module: module!, action };
 }
 
 export async function allowsBranchPermission(roleName: RoleName, scope: { module: string; action: string }) {
+  if (!isKnownPermission(scope)) return false;
   if (roleName === 'ADMIN') return true;
   const rule = await prisma.permission.findUnique({
     where: { roleName_module_action: { roleName, ...scope } },
     select: { allowed: true, enforced: true },
   });
-  return !rule?.enforced || rule.allowed;
+  if (!rule) return defaultPermission(roleName, scope);
+  return rule.enforced ? rule.allowed : false;
 }
 
 export async function canAccessShop(userId: string, role: RoleName, shopId: string) {
@@ -73,9 +73,15 @@ export const requireShop: RequestHandler = async (req, _res, next) => {
     if (!req.auth) throw new ApiError(401, 'Authentication required', 'AUTH_REQUIRED');
     const shopId = req.params.shopId;
     if (typeof shopId !== 'string' || !shopId) throw new ApiError(400, 'shopId is required', 'SHOP_REQUIRED');
-    if (!await canAccessShop(req.auth.userId, req.auth.role, shopId)) throw new ApiError(403, 'You cannot access this shop', 'SHOP_FORBIDDEN');
     const scope = branchPermission(req.baseUrl, String(req.route?.path ?? ''), req.method);
-    if (scope && !await allowsBranchPermission(req.auth.role, scope)) throw new ApiError(403, 'Permission denied', 'PERMISSION_DENIED');
+    const [hasShop, hasPermission] = await Promise.all([
+      canAccessShop(req.auth.userId, req.auth.role, shopId),
+      scope ? allowsBranchPermission(req.auth.role, scope) : Promise.resolve(true),
+    ]);
+    if (!hasShop) throw new ApiError(403, 'You cannot access this shop', 'SHOP_FORBIDDEN');
+    if (!hasPermission) throw new ApiError(403, 'Permission denied', 'PERMISSION_DENIED');
     next();
   } catch (error) { next(error); }
 };
+
+export { permissionModules, permissionActions };

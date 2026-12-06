@@ -1,3 +1,4 @@
+import { summarizeManagerShops } from './managerOverview.js';
 import { routeParams } from '../../utils/routeParams.js';
 import { Prisma } from '@prisma/client';
 import { Router } from 'express';
@@ -29,15 +30,16 @@ shopsRouter.get('/:shopId/dashboard', requireRole('MANAGER', 'ADMIN'), requireSh
   try {
     const params = routeParams(req);
     const shopId = params.shopId;
-    const [shop, orders, tasks, inventory] = await Promise.all([
+    const [shop, orders, tasks, inventory, activeOrderCount] = await Promise.all([
       prisma.shop.findUnique({ where: { id: shopId }, include: { settings: true } }),
       prisma.order.groupBy({ by: ['status'], where: { shopId, createdAt: { gte: new Date(new Date().setHours(0, 0, 0, 0)) } }, _count: { _all: true }, _sum: { total: true } }),
       prisma.taskAssignment.groupBy({ by: ['status'], where: { shopId }, _count: { _all: true } }),
       prisma.inventoryItem.findMany({ where: { shopId }, take: 100 }),
+      prisma.order.count({where:{shopId,status:{notIn:['COMPLETED','PAID','CANCELLED']}}}),
     ]);
     if (!shop) throw new ApiError(404, 'Shop not found', 'SHOP_NOT_FOUND');
     const inventoryAlerts = inventory.filter((item) => Number(item.quantity) < Number(item.minimum)).slice(0, 20);
-    ok(res, { shop, orders, tasks, inventoryAlerts });
+    ok(res, { shop, orders, tasks, inventoryAlerts, activeOrderCount });
   } catch (error) { next(error); }
 });
 
@@ -64,7 +66,7 @@ const settingsSchema = z.object({
   taxPercent: z.string().regex(/^\d{1,3}(\.\d{1,2})?$/).refine((value) => new Prisma.Decimal(value).lte(100), 'Tax rate cannot exceed 100 percent').optional(), refundApprovalRequired: z.boolean().optional(),
 });
 
-shopsRouter.patch('/:shopId/settings', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+shopsRouter.patch('/:shopId/settings', requireRole('ADMIN'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const input = settingsSchema.parse(req.body);
@@ -160,5 +162,29 @@ shopsRouter.post('/:shopId/tables/:tableId/archive', requireRole('MANAGER'), req
       return value;
     });
     ok(res, archived);
+  } catch (error) { next(error); }
+});
+
+shopsRouter.get('/manager/overview', requireRole('MANAGER'), async (req, res, next) => {
+  try {
+    const userId = req.auth!.userId;
+    const shops = await prisma.shop.findMany({ where: { active: true, archivedAt: null, managerAssignments: { some: { userId } } }, include: { settings: { select: { timezone: true, currency: true } } }, orderBy: { name: 'asc' } });
+    const summaries = await summarizeManagerShops(prisma, shops);
+    const totalSales = summaries.reduce((sum, item) => sum + item.today.sales, 0);
+    ok(res, { shops: summaries, totals: {
+      assignedShops: summaries.length,
+      openShops: summaries.filter((item) => item.shop.isOpen).length,
+      closedShops: summaries.filter((item) => !item.shop.isOpen).length,
+      sales: totalSales,
+      orders: summaries.reduce((sum, item) => sum + item.today.orders, 0),
+      activeOrders: summaries.reduce((sum, item) => sum + item.today.activeOrders, 0),
+      completedOrders: summaries.reduce((sum, item) => sum + item.today.completedOrders, 0),
+      employeesWorking: summaries.reduce((sum, item) => sum + item.employees.working, 0),
+      assignedEmployees: summaries.reduce((sum, item) => sum + item.employees.total, 0),
+      assignedTasks: summaries.reduce((sum, item) => sum + item.tasks.assigned, 0),
+      completedTasks: summaries.reduce((sum, item) => sum + item.tasks.completed, 0),
+      ongoingTasks: summaries.reduce((sum, item) => sum + item.tasks.ongoing, 0),
+      overdueTasks: summaries.reduce((sum, item) => sum + item.tasks.overdue, 0),
+    } });
   } catch (error) { next(error); }
 });

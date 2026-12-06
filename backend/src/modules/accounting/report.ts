@@ -85,7 +85,8 @@ export async function financialSummary(tx: Prisma.TransactionClient, period: Ret
   const otherUsage = balance(accounts.stockUsage);
   const grossProfit = netSales.minus(cogs);
   const netProfit = grossProfit.minus(expenses).minus(payroll).minus(waste).minus(otherUsage);
-  const knownGross = !unresolvedCosts && !legacyOrders && !unknownRefunds && !Number(legacyRefunds[0].count);
+  const hasSales = grossSales.gt(0);
+  const knownGross = hasSales && !unresolvedCosts && !legacyOrders && !unknownRefunds && !Number(legacyRefunds[0].count);
   const knownNet = knownGross && !unpricedWaste && !Number(legacyPayroll[0].count) && !Number(legacyExpenses[0].count);
   const journalDebits = lines.reduce((sum, line) => sum.plus(line._sum.debit ?? zero), zero);
   const journalCredits = lines.reduce((sum, line) => sum.plus(line._sum.credit ?? zero), zero);

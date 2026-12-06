@@ -43,19 +43,22 @@ adminRouter.get('/dashboard', async (req, res, next) => {
     let calendar: Intl.DateTimeFormat;
     try { calendar = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }); }
     catch { throw new ApiError(400, 'Choose a valid reporting timezone', 'INVALID_TIMEZONE'); }
-    const [shops, users, orders, recognizedOrders, payments, purchases, expenses, payroll, inventory, tasks, refundRecords, auditCount, accounting] = await Promise.all([
+    const range = { gte: start, lte: end };
+    const where = { shopId: shopFilter };
+    const [shops, users, orders, recognizedOrders, payments, purchases, expenses, paidPayroll, inventoryCount, lowStock, tasks, refunds, auditCount, accounting] = await Promise.all([
       prisma.shop.findMany({ where: { ...(shopIds?.length ? { id: shopFilter } : {}) }, select: { id: true, isOpen: true, active: true, settings: { select: { currency: true } } } }),
-      prisma.user.count({ where: { archivedAt: null } }),
-      prisma.order.findMany({ where: { shopId: shopFilter, createdAt: { gte: start, lte: end } }, select: { status: true, type: true } }),
-      prisma.order.findMany({ where: { shopId: shopFilter, recognizedAt: { gte: start, lte: end } }, select: { subtotal: true, recognizedAt: true } }),
-      prisma.payment.findMany({ where: { ...(shopIds?.length ? { shopId: shopFilter } : {}), createdAt: { gte: start, lte: end } }, select: { amount: true, status: true, methodCode: true } }),
-      prisma.purchase.findMany({ where: { ...(shopIds?.length ? { shopId: shopFilter } : {}), purchaseDate: { gte: start, lte: end } }, select: { total: true, status: true } }),
-      prisma.expense.findMany({ where: { ...(shopIds?.length ? { shopId: shopFilter } : {}), expenseDate: { gte: start, lte: end }, status: 'APPROVED' }, select: { amount: true, category: true, expenseDate: true } }),
-      prisma.payroll.findMany({ where: { ...(shopIds?.length ? { shopId: shopFilter } : {}), paidAt: { gte: start, lte: end } }, select: { netPay: true, status: true, paidAt: true } }),
-      prisma.inventoryItem.findMany({ where: { ...(shopIds?.length ? { shopId: shopFilter } : {}) }, select: { quantity: true, minimum: true } }),
-      prisma.taskAssignment.findMany({ where: { ...(shopIds?.length ? { shopId: shopFilter } : {}) }, select: { status: true } }),
-      prisma.refund.findMany({ where: { ...(shopIds?.length ? { shopId: shopFilter } : {}), OR: [{ reviewedAt: { gte: start, lte: end } }, { reviewedAt: null, createdAt: { gte: start, lte: end } }] }, select: { amount: true, status: true } }),
-      prisma.auditLog.count({ where: { createdAt: { gte: start, lte: end } } }),
+      prisma.user.groupBy({ by: ['status'], where: { archivedAt: null }, _count: { _all: true } }),
+      prisma.order.groupBy({ by: ['status', 'type'], where: { ...where, createdAt: range }, _count: { _all: true } }),
+      prisma.order.findMany({ where: { ...where, recognizedAt: range }, select: { subtotal: true, recognizedAt: true } }),
+      prisma.payment.groupBy({ by: ['status', 'methodCode'], where: { ...where, createdAt: range }, _count: { _all: true }, _sum: { amount: true } }),
+      prisma.purchase.aggregate({ where: { ...where, purchaseDate: range, status: 'APPROVED' }, _sum: { total: true } }),
+      prisma.expense.findMany({ where: { ...where, expenseDate: range, status: 'APPROVED' }, select: { amount: true, expenseDate: true } }),
+      prisma.payroll.findMany({ where: { ...where, paidAt: range, status: 'PAID' }, select: { netPay: true, paidAt: true } }),
+      prisma.inventoryItem.count({ where }),
+      prisma.inventoryItem.count({ where: { ...where, quantity: { lt: prisma.inventoryItem.fields.minimum } } }),
+      prisma.taskAssignment.groupBy({ by: ['status'], where, _count: { _all: true } }),
+      prisma.refund.aggregate({ where: { ...where, status: 'APPROVED', OR: [{ reviewedAt: range }, { reviewedAt: null, createdAt: range }] }, _sum: { amount: true } }),
+      prisma.auditLog.count({ where: { createdAt: range } }),
       prisma.$transaction((tx) => financialSummary(tx, { start, end, shopIds: shopIds ?? [] })),
     ]);
 
@@ -63,14 +66,13 @@ adminRouter.get('/dashboard', async (req, res, next) => {
     if (currencies.size > 1) throw new ApiError(422, 'Select branches that use the same currency to compare financial totals', 'MIXED_CURRENCIES');
     const currency = currencies.values().next().value ?? 'INR';
     const successfulPayments = payments.filter((payment) => collectedStatuses.some((status) => payment.status === status));
-    const collections = successfulPayments.reduce((sum, payment) => sum.plus(payment.amount.toString()), new Decimal(0));
-    const purchaseCost = purchases.filter((purchase) => purchase.status === 'APPROVED').reduce((sum, purchase) => sum.plus(purchase.total.toString()), new Decimal(0));
+    const collections = successfulPayments.reduce((sum, payment) => sum.plus(payment._sum.amount?.toString() ?? '0'), new Decimal(0));
+    const purchaseCost = new Decimal(purchases._sum.total?.toString() ?? '0');
     const operatingExpenses = expenses.reduce((sum, expense) => sum.plus(expense.amount.toString()), new Decimal(0));
-    const paidPayroll = payroll.filter((item) => item.status === 'PAID');
     const payrollExpenses = paidPayroll.reduce((sum, item) => sum.plus(item.netPay.toString()), new Decimal(0));
     const totalExpenses = operatingExpenses.plus(payrollExpenses);
-    const refundTotal = refundRecords.reduce((sum, refund) => refund.status === 'APPROVED' ? sum.plus(refund.amount.toString()) : sum, new Decimal(0));
-    const lowStock = inventory.filter((item) => item.quantity.lt(item.minimum)).length;
+    const refundTotal = new Decimal(refunds._sum.amount?.toString() ?? '0');
+    const countRows = (rows: {_count: {_all: number}}[]) => rows.reduce((sum, row) => sum + row._count._all, 0);
     const days = new Map<string, { sales: Decimal; expenses: Decimal }>();
     function add(date: Date, field: 'sales' | 'expenses', amount: string) {
       const parts = Object.fromEntries(calendar.formatToParts(date).map(({ type, value }) => [type, value]));
@@ -89,15 +91,15 @@ adminRouter.get('/dashboard', async (req, res, next) => {
     ok(res, {
       period: { start, end, timezone },
       currency,
-      branches: { total: shops.length, active: shops.filter((shop) => shop.active).length, open: shops.filter((shop) => shop.isOpen).length, closed: shops.filter((shop) => !shop.isOpen).length },
-      employees: { total: users, active: await prisma.user.count({ where: { status: 'ACTIVE', archivedAt: null } } ) },
+      branches: { total: shops.length, active: shops.filter((shop) => shop.active).length, open: shops.filter((shop) => shop.isOpen).length, closed: shops.filter((shop) => shop.active && !shop.isOpen).length },
+      employees: { total: countRows(users), active: countRows(users.filter(user => user.status === 'ACTIVE')) },
       series,
       sales: { grossSales: accounting.sales.grossSales, salesTax: accounting.sales.tax, collections: collections.toFixed(2), grossProfit: accounting.sales.grossProfit, netProfit: accounting.sales.netProfit, profitMargin: accounting.sales.margin, refunds: refundTotal.toFixed(2), netCollections: collections.minus(refundTotal).toFixed(2), averageOrderValue: recognizedOrders.length ? new Decimal(accounting.sales.grossSales).div(recognizedOrders.length).toFixed(2) : '0.00' },
-      orders: { total: orders.length, completed: orders.filter((order) => ['PAID', 'COMPLETED'].includes(order.status)).length, pending: orders.filter((order) => ['SUBMITTED', 'ACCEPTED', 'PREPARING', 'READY', 'AWAITING_PAYMENT'].includes(order.status)).length, cancelled: orders.filter((order) => order.status === 'CANCELLED').length, dineIn: orders.filter((order) => order.type === 'DINE_IN').length, takeaway: orders.filter((order) => order.type === 'TAKEAWAY').length },
-      payments: { pending: payments.filter((payment) => payment.status === 'PENDING').length, succeeded: successfulPayments.length, byMethod: Object.entries(successfulPayments.reduce((acc: Record<string, Decimal>, payment) => { acc[payment.methodCode] = (acc[payment.methodCode] || new Decimal(0)).plus(payment.amount.toString()); return acc; }, {})).map(([method, amount]) => ({ method, amount: amount.toFixed(2) })) },
+      orders: { total: countRows(orders), completed: countRows(orders.filter((order) => ['PAID', 'COMPLETED'].includes(order.status))), pending: countRows(orders.filter((order) => ['SUBMITTED', 'ACCEPTED', 'PREPARING', 'READY', 'AWAITING_PAYMENT'].includes(order.status))), cancelled: countRows(orders.filter((order) => order.status === 'CANCELLED')), dineIn: countRows(orders.filter((order) => order.type === 'DINE_IN')), takeaway: countRows(orders.filter((order) => order.type === 'TAKEAWAY')) },
+      payments: { pending: countRows(payments.filter((payment) => payment.status === 'PENDING')), succeeded: countRows(successfulPayments), byMethod: Object.entries(successfulPayments.reduce((acc: Record<string, Decimal>, payment) => { acc[payment.methodCode] = (acc[payment.methodCode] || new Decimal(0)).plus(payment._sum.amount?.toString() ?? '0'); return acc; }, {})).map(([method, amount]) => ({ method, amount: amount.toFixed(2) })) },
       expenses: { purchases: purchaseCost.toFixed(2), operating: operatingExpenses.toFixed(2), payroll: payrollExpenses.toFixed(2), total: totalExpenses.toFixed(2) },
-      inventory: { items: inventory.length, lowStock, valuationUnavailable: accounting.stock.unknownItems > 0 },
-      tasks: { completed: tasks.filter((task) => task.status === 'COMPLETED').length, pending: tasks.filter((task) => task.status !== 'COMPLETED' && task.status !== 'CANCELLED').length, overdue: tasks.filter((task) => task.status === 'OVERDUE').length },
+      inventory: { items: inventoryCount, lowStock, valuationUnavailable: accounting.stock.unknownItems > 0 },
+      tasks: { completed: countRows(tasks.filter((task) => task.status === 'COMPLETED')), pending: countRows(tasks.filter((task) => task.status !== 'COMPLETED' && task.status !== 'CANCELLED')), overdue: countRows(tasks.filter((task) => task.status === 'OVERDUE')) },
       accounting,
       auditCount,
     });
@@ -132,6 +134,7 @@ adminRouter.post('/branches', async (req, res, next) => {
 adminRouter.patch('/branches/:branchId', async (req, res, next) => {
   try {
     const input = branchSchema.partial().strict().parse(req.body);
+    if (req.body.timezone === undefined) delete input.timezone;
     const before = await prisma.shop.findUnique({ where: { id: req.params.branchId } });
     if (!before) throw new ApiError(404, 'Branch not found', 'BRANCH_NOT_FOUND');
     const updated = await prisma.$transaction(async (tx) => {
@@ -153,7 +156,7 @@ adminRouter.post('/branches/:branchId/archive', async (req, res, next) => {
       if (!input.active && await tx.order.count({ where: { shopId: before.id, status: { notIn: ['PAID', 'COMPLETED', 'CANCELLED', 'DRAFT'] } } })) {
         throw new ApiError(409, 'Branch has unresolved operations', 'BRANCH_UNRESOLVED');
       }
-      const branch = await tx.shop.update({ where: { id: before.id }, data: { active: input.active, archivedAt: input.active ? null : new Date(), isOpen: input.active ? before.isOpen : false } });
+      const branch = await tx.shop.update({ where: { id: before.id }, data: { active: input.active, archivedAt: input.active ? null : new Date(), isOpen: input.active } });
       await audit(req, before.id, input.active ? 'BRANCH_RESTORED' : 'BRANCH_ARCHIVED', 'BRANCHES', 'shop', before.id, before, { active: input.active }, input.reason, tx);
       await tx.outboxEvent.create({ data: { type: 'shop.updated', payload: { shopId: before.id } } });
       return branch;
@@ -162,11 +165,78 @@ adminRouter.post('/branches/:branchId/archive', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+// Assignment is additive, not a replacement of a manager's other branches.
+const branchEmployeeSelect = {
+  ...safeUserFields,
+  employeeAssignments: { include: { shop: { select: { id: true, name: true } } } },
+  managerAssignments: { include: { shop: { select: { id: true, name: true } } } },
+} satisfies Prisma.UserSelect;
+
+adminRouter.get('/branches/:branchId/eligible-employees', async (req, res, next) => {
+  try {
+    const branchId = req.params.branchId;
+    const { search, role, page, limit } = z.object({
+      search: z.string().trim().max(191).default(''),
+      role: z.enum(['MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET']).optional(),
+      page: z.coerce.number().int().min(1).max(100000).default(1),
+      limit: z.coerce.number().int().min(1).max(100).default(30),
+    }).parse(req.query);
+    const branch = await prisma.shop.findUnique({ where: { id: branchId }, select: { active: true, archivedAt: true } });
+    if (!branch) throw new ApiError(404, 'Branch not found', 'BRANCH_NOT_FOUND');
+    if (!branch.active || branch.archivedAt) throw new ApiError(409, 'Restore this branch first', 'BRANCH_ARCHIVED');
+    const where: Prisma.UserWhereInput = {
+      status: 'ACTIVE', archivedAt: null,
+      AND: [
+        role ? { role: { name: role } } : {},
+        search ? { OR: [{ fullName: { contains: search } }, { email: { contains: search } }] } : {},
+        { OR: [
+          { role: { name: 'MANAGER' }, managerAssignments: { none: { shopId: branchId } }, employeeAssignments: { none: { shopId: branchId } } },
+          { role: { name: { in: ['CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET'] } }, employeeAssignments: { none: {} }, managerAssignments: { none: {} } },
+        ] },
+      ],
+    };
+    const [items, total] = await Promise.all([
+      prisma.user.findMany({ where, select: branchEmployeeSelect, orderBy: [{ fullName: 'asc' }, { id: 'asc' }], skip: (page - 1) * limit, take: limit }),
+      prisma.user.count({ where }),
+    ]);
+    ok(res, { items, pagination: { page, limit, total, pages: Math.ceil(total / limit) } });
+  } catch (error) { next(error); }
+});
+
+adminRouter.post('/branches/:branchId/assign-employee', async (req, res, next) => {
+  try {
+    const branchId = req.params.branchId;
+    const { userId } = z.object({ userId: z.string().min(1).max(191) }).strict().parse(req.body);
+    const result = await prisma.$transaction(async (tx) => {
+      // Same user lock as both existing user update endpoints. Lock the target
+      // branch too so archiving cannot race an assignment.
+      await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${userId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM Shop WHERE id = ${branchId} FOR UPDATE`;
+      const branch = await tx.shop.findUnique({ where: { id: branchId }, select: { active: true, archivedAt: true } });
+      if (!branch) throw new ApiError(404, 'Branch not found', 'BRANCH_NOT_FOUND');
+      if (!branch.active || branch.archivedAt) throw new ApiError(409, 'Restore this branch first', 'BRANCH_ARCHIVED');
+      const employee = await tx.user.findUnique({ where: { id: userId }, select: branchEmployeeSelect });
+      if (!employee) throw new ApiError(404, 'Employee not found', 'USER_NOT_FOUND');
+      if (employee.archivedAt || employee.status !== 'ACTIVE' || employee.role.name === 'ADMIN') throw new ApiError(409, 'Choose an active employee', 'EMPLOYEE_NOT_ELIGIBLE');
+      const assignments = [...employee.managerAssignments, ...employee.employeeAssignments];
+      // Safe retries: a previously completed assignment has no new mutation.
+      if (assignments.some(row => row.shopId === branchId)) return employee;
+      if (employee.role.name !== 'MANAGER' && assignments.length) throw new ApiError(409, 'Employee is already assigned to another branch', 'EMPLOYEE_ALREADY_ASSIGNED');
+      if (employee.role.name === 'MANAGER') await tx.managerShopAssignment.create({ data: { userId, shopId: branchId } });
+      else await tx.employeeShopAssignment.create({ data: { userId, shopId: branchId } });
+      await tx.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
+      await audit(req, branchId, 'EMPLOYEE_BRANCH_ASSIGNED', 'USERS', 'user', userId, { shopIds: assignments.map(row => row.shopId) }, { shopIds: [...assignments.map(row => row.shopId), branchId] }, 'Assign existing employee to branch', tx);
+      return tx.user.findUniqueOrThrow({ where: { id: userId }, select: branchEmployeeSelect });
+    }, { maxWait: 15_000, timeout: 30_000 });
+    ok(res, result);
+  } catch (error) { next(error); }
+});
+
 adminRouter.get('/users', async (req, res, next) => {
   try {
     const { search, role, status, branchId, page, limit: take } = z.object({
       search: z.string().trim().max(191).default(''),
-      role: z.enum(['ADMIN', 'MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF']).optional(),
+      role: z.enum(['ADMIN', 'MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET']).optional(),
       status: z.enum(['ACTIVE', 'INACTIVE', 'LOCKED']).optional(),
       branchId: z.string().max(191).optional(),
       page: z.coerce.number().int().min(1).max(100000).default(1),
@@ -200,7 +270,7 @@ adminRouter.get('/users', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-const adminUserSchema = z.object({ fullName: z.string().trim().min(2).max(100), email: z.string().email().transform((value) => value.toLowerCase()), phone: z.string().trim().max(30).optional(), role: z.enum(['ADMIN', 'MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF']), password: z.string().min(12).max(128).optional(), shopIds: z.array(z.string()).default([]), status: z.enum(['ACTIVE', 'INACTIVE', 'LOCKED']).default('ACTIVE'), forcePasswordChange: z.boolean().default(false), reason: z.string().trim().min(3).max(500).optional() });
+const adminUserSchema = z.object({ fullName: z.string().trim().min(2).max(100), email: z.string().email().transform((value) => value.toLowerCase()), phone: z.string().trim().max(30).optional(), role: z.enum(['ADMIN', 'MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET']), password: z.string().min(12).max(128).optional(), shopIds: z.array(z.string()).default([]), status: z.enum(['ACTIVE', 'INACTIVE', 'LOCKED']).default('ACTIVE'), forcePasswordChange: z.boolean().default(false), reason: z.string().trim().min(3).max(500).optional() });
 adminRouter.post('/users', async (req, res, next) => {
   try {
     const input = adminUserSchema.parse(req.body);
@@ -209,7 +279,7 @@ adminRouter.post('/users', async (req, res, next) => {
     if (!role) throw new ApiError(400, 'Invalid role', 'INVALID_ROLE');
     const passwordHash = await argon2.hash(input.password || 'Temporary-' + randomUUID(), { type: argon2.argon2id });
     const created = await prisma.$transaction(async (tx) => {
-      await validateUserShops(tx, input.role, input.shopIds);
+      await validateUserShops(tx, input.role, input.shopIds, true);
       const value = await tx.user.create({
         data: { fullName: input.fullName, email: input.email, phone: input.phone, status: input.status, forcePasswordChange: input.forcePasswordChange, passwordHash, roleId: role.id, profile: { create: {} } },
         select: safeUserFields,
@@ -224,7 +294,7 @@ adminRouter.post('/users', async (req, res, next) => {
 
 adminRouter.patch('/users/:userId', async (req, res, next) => {
   try {
-    const input = z.object({ fullName: z.string().trim().min(2).max(100).optional(), phone: z.string().trim().max(30).optional(), role: z.enum(['ADMIN', 'MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF']).optional(), status: z.enum(['ACTIVE', 'INACTIVE', 'LOCKED']).optional(), forcePasswordChange: z.boolean().optional(), shopIds: z.array(z.string()).optional(), reason: z.string().trim().min(3).max(500).optional() }).parse(req.body);
+    const input = z.object({ fullName: z.string().trim().min(2).max(100).optional(), phone: z.string().trim().max(30).optional(), role: z.enum(['ADMIN', 'MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET']).optional(), status: z.enum(['ACTIVE', 'INACTIVE', 'LOCKED']).optional(), forcePasswordChange: z.boolean().optional(), shopIds: z.array(z.string()).optional(), reason: z.string().trim().min(3).max(500).optional() }).parse(req.body);
     const updated = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM \`Role\` WHERE name = 'ADMIN' FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${req.params.userId} FOR UPDATE`;
@@ -239,7 +309,7 @@ adminRouter.patch('/users/:userId', async (req, res, next) => {
       }
       if (roleChanged || input.shopIds) {
         const shopIds = input.shopIds ?? (roleName === 'ADMIN' ? [] : assignedShopIds(before));
-        await validateUserShops(tx, roleName, shopIds);
+        await validateUserShops(tx, roleName, shopIds, true);
         await replaceUserShops(tx, before.id, roleName, shopIds);
       }
       const value = await tx.user.update({
@@ -252,7 +322,7 @@ adminRouter.patch('/users/:userId', async (req, res, next) => {
       }
       await audit(req, input.shopIds?.[0] || null, 'USER_UPDATED', 'USERS', 'user', before.id, before, input, input.reason, tx);
       return value;
-    });
+    }, { maxWait: 15_000, timeout: 30_000 });
     ok(res, updated);
   } catch (error) { next(error); }
 });
@@ -299,7 +369,7 @@ adminRouter.get('/permissions', async (_req, res, next) => {
 
 adminRouter.put('/permissions', async (req, res, next) => {
   try {
-    const input = z.object({ roleName: z.enum(['MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF']), module: z.string().trim().toUpperCase().pipe(z.enum(permissionModules)), action: z.enum(permissionActions), allowed: z.boolean(), reason: z.string().trim().min(3).max(500) }).parse(req.body);
+    const input = z.object({ roleName: z.enum(['MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET']), module: z.string().trim().toUpperCase().pipe(z.enum(permissionModules)), action: z.enum(permissionActions), allowed: z.boolean(), reason: z.string().trim().min(3).max(500) }).parse(req.body);
     const value = await prisma.$transaction(async (tx) => {
       const before = await tx.permission.findUnique({ where: { roleName_module_action: { roleName: input.roleName, module: input.module, action: input.action } } });
       const updated = await tx.permission.upsert({ where: { roleName_module_action: { roleName: input.roleName, module: input.module, action: input.action } }, create: { roleName: input.roleName, module: input.module, action: input.action, allowed: input.allowed, enforced: true }, update: { allowed: input.allowed, enforced: true } });
@@ -516,7 +586,7 @@ adminRouter.post('/payroll', async (req, res, next) => {
       await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${input.userId} FOR UPDATE`;
       const employee = await tx.user.findFirst({ where: { id: input.userId, OR: [
         { role: { name: 'MANAGER' }, managerAssignments: { some: { shopId: input.shopId } } },
-        { role: { name: { in: ['CASHIER', 'WAITER', 'KITCHEN_STAFF'] } }, employeeAssignments: { some: { shopId: input.shopId } } },
+        { role: { name: { in: ['CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET'] } }, employeeAssignments: { some: { shopId: input.shopId } } },
       ] }, select: { id: true } });
       if (!employee) throw new ApiError(400, 'Employee is not assigned to this branch', 'PAYROLL_BRANCH_INVALID');
       if (await tx.payroll.count({ where: { shopId: input.shopId, userId: input.userId, periodStart: { lte: input.periodEnd }, periodEnd: { gte: input.periodStart } } })) {

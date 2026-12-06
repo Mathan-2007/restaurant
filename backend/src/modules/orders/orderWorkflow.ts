@@ -22,7 +22,7 @@ export function canTransitionTicket(from: string, to: string) {
 }
 
 export function assertServiceTransition(order: Pick<Order, 'type' | 'status' | 'createdById'>, target: 'SERVED' | 'COMPLETED' | 'CANCELLED', role: RoleName, actorId: string, paymentCollected: boolean, hasFunds = paymentCollected) {
-  const supervisor = role === 'ADMIN' || role === 'MANAGER';
+  const supervisor = role === 'ADMIN';
   const owner = order.createdById === actorId;
   if (target === 'SERVED') {
     if (!supervisor && role !== 'WAITER') throw new ApiError(403, 'Only service staff can mark an order served', 'ORDER_ROLE');

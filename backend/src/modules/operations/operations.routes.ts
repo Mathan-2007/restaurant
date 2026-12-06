@@ -14,10 +14,14 @@ import { finishTableSession, lockOrder, openOrderTableSession } from '../orders/
 import { cashierRouter } from './cashier.routes.js';
 import { csvCell } from '../../utils/csv.js';
 import { recognizedSales, salesPeriod } from '../reports/salesScope.js';
+import { lockStock, stockItem } from '../accounting/stock.js';
+import { completeOutletSale } from '../orders/outletSale.js';
 
 export const operationsRouter = Router();
 operationsRouter.use(requireAuth);
 operationsRouter.use(cashierRouter);
+// Uses TASKS UPDATE permission; no general ORDERS or PAYMENTS access for Outlet.
+operationsRouter.post('/:shopId/tasks/:taskId/complete-outlet-sale', requireRole('OUTLET'), requireShop, completeOutletSale);
 
 const reservationSchema = z.object({ tableId: z.string().min(1), customerName: z.string().trim().min(2).max(100), phone: z.string().trim().max(20).optional(), partySize: z.number().int().min(1).max(40), reservedAt: z.coerce.date(), notes: z.string().max(500).optional() });
 operationsRouter.post('/:shopId/reservations', requireRole('MANAGER', 'WAITER'), requireShop, async (req, res, next) => {
@@ -128,8 +132,8 @@ function openEvidenceTask(shopId: string, taskId: string, userId: string): Prism
   return {
     id: taskId, shopId, scheduledStart: { lte: new Date() }, scheduledEnd: { gt: new Date() },
     OR: [{ photoAllowed: true }, { photoRequired: true }],
-    members: { some: { userId, status: { not: 'COMPLETED' } } },
-    status: { notIn: ['COMPLETED', 'CANCELLED', 'AWAITING_APPROVAL', 'REJECTED'] },
+    members: { some: { userId, status: { in: ['SCHEDULED', 'AVAILABLE', 'IN_PROGRESS', 'AWAITING_EVIDENCE'] } } },
+    status: { in: ['SCHEDULED', 'AVAILABLE', 'IN_PROGRESS', 'AWAITING_EVIDENCE'] },
   };
 }
 
@@ -151,7 +155,39 @@ operationsRouter.post('/:shopId/tasks/:taskId/photo', requireShop, async (req, _
   try {
     const { shopId, taskId } = routeParams(req);
     const count = await prisma.taskAssignment.count({ where: openEvidenceTask(shopId, taskId, req.auth!.userId) });
-    if (!count) throw new ApiError(404, 'Task not found or not open for evidence', 'TASK_NOT_FOUND');
+    if (!count) {
+      const task = await prisma.taskAssignment.findFirst({
+        where: {
+          id: taskId,
+          shopId,
+          members: { some: { userId: req.auth!.userId } },
+        },
+        include: {
+          members: {
+            where: { userId: req.auth!.userId },
+          },
+        },
+      });
+
+      if (!task)
+        throw new ApiError(404, 'Task not found or not assigned to you', 'TASK_NOT_FOUND');
+
+      const now = new Date();
+
+      if (task.scheduledStart > now)
+        throw new ApiError(409, 'This task has not started yet', 'TASK_NOT_STARTED');
+
+      if (task.scheduledEnd <= now)
+        throw new ApiError(409, 'Task deadline passed. Ask your manager to extend the task', 'TASK_DEADLINE_PASSED');
+
+      if (!task.photoAllowed && !task.photoRequired)
+        throw new ApiError(409, 'Photo evidence is not enabled for this task', 'PHOTO_NOT_ALLOWED');
+
+      if (task.members.some(member => member.status === 'COMPLETED'))
+        throw new ApiError(409, 'You have already completed this task', 'TASK_COMPLETED');
+
+      throw new ApiError(409, 'Task is not open for evidence. Status: ' + task.status, 'TASK_NOT_OPEN');
+    }
     next();
   } catch (error) { next(error); }
 }, evidenceUpload.array('photos', 10), async (req, res, next) => {
@@ -161,7 +197,7 @@ operationsRouter.post('/:shopId/tasks/:taskId/photo', requireShop, async (req, _
     if (!files.length || !(await Promise.all(files.map(matchesImageHeader))).every(Boolean)) {
       throw new ApiError(400, 'Choose valid JPEG, PNG or WebP photos', 'PHOTO_INVALID');
     }
-    await prisma.$transaction(async (tx) => {
+    const evidenceCount = await prisma.$transaction(async (tx) => {
       const { shopId, taskId } = params;
       const userId = req.auth!.userId;
       await tx.$queryRaw`SELECT id FROM TaskAssignment WHERE id = ${taskId} AND shopId = ${shopId} FOR UPDATE`;
@@ -172,15 +208,16 @@ operationsRouter.post('/:shopId/tasks/:taskId/photo', requireShop, async (req, _
       await tx.taskPhotoEvidence.createMany({ data: files.map((file) => ({ assignmentId: taskId, userId, fileName: path.basename(file.path), mimeType: file.mimetype, fileSize: file.size, storagePath: file.path })) });
       await tx.auditLog.create({ data: { shopId, actorId: userId, module: 'TASKS', action: 'TASK_PHOTO_UPLOADED', resourceType: 'task', resourceId: taskId, requestId: String(req.headers['x-request-id']), afterJson: { count: files.length } } });
       await tx.outboxEvent.create({ data: { type: 'task.updated', payload: { shopId, taskId } } });
+      return previous + files.length;
     });
-    ok(res, { uploaded: files.length }, 201);
+    ok(res, { uploaded: files.length, evidenceCount }, 201);
   } catch (error) {
     await Promise.allSettled(files.map((file) => unlink(file.path)));
     next(error);
   }
 });
 
-operationsRouter.post('/:shopId/preparation', requireRole('MANAGER', 'KITCHEN_STAFF'), requireShop, async (req, res, next) => {
+operationsRouter.post('/:shopId/preparation', requireRole('KITCHEN_STAFF'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const input = z.object({ menuItemId: z.string().min(1), planned: z.string().regex(/^\d+(\.\d{1,3})?$/), actual: z.string().regex(/^\d+(\.\d{1,3})?$/), wasted: z.string().regex(/^\d+(\.\d{1,3})?$/).default('0'), startedAt: z.coerce.date().optional(), completedAt: z.coerce.date().optional(), notes: z.string().max(1000).optional() }).parse(req.body);
@@ -196,20 +233,42 @@ operationsRouter.post('/:shopId/preparation', requireRole('MANAGER', 'KITCHEN_ST
 
 const portionQuantity = z.string().regex(/^\d{1,9}(\.\d{1,3})?$/);
 
-operationsRouter.get('/:shopId/remaining-food', requireRole('MANAGER', 'KITCHEN_STAFF'), requireShop, async (req, res, next) => {
+operationsRouter.get('/:shopId/remaining-food', requireRole('MANAGER', 'KITCHEN_STAFF', 'WAITER', 'CASHIER', 'OUTLET'), requireShop, async (req, res, next) => {
   try {
     const { shopId } = routeParams(req);
-    const { page } = z.object({ page: z.coerce.number().int().min(1).max(1000).default(1) }).parse(req.query);
-    const where = { shopId, recordedById: req.auth!.role === 'KITCHEN_STAFF' ? req.auth!.userId : undefined };
+    const { page, date } = z.object({ page: z.coerce.number().int().min(1).max(1000).default(1), date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }).parse(req.query);
+    const where = { shopId, recordedById: ['ADMIN', 'MANAGER'].includes(req.auth!.role) ? undefined : req.auth!.userId };
+    const shop = await prisma.shop.findUnique({ where: { id: shopId }, include: { settings: { select: { timezone: true } } } });
+    const timezone = shop?.settings?.timezone ?? shop?.timezone ?? 'Asia/Kolkata';
+    const dateKey = date ?? new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const parts = dateKey.split('-').map(Number);
+    const localStart = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    const next = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + 1));
+    const toUtc = (value: Date) => {
+      const target = value.getTime();
+      let guess = target;
+      for (let i = 0; i < 3; i++) {
+        const formatted = new Intl.DateTimeFormat('en-GB', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(guess));
+        const p = Object.fromEntries(formatted.map((part) => [part.type, part.value]));
+        const represented = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute));
+        guess += target - represented;
+      }
+      return new Date(guess);
+    };
+    const rangeStart = toUtc(localStart);
+    const rangeEnd = toUtc(next);
     const [records, menu] = await Promise.all([
-      prisma.remainingFoodRecord.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * 25, take: 26 }),
-      prisma.menuItem.findMany({ where: { category: { shopId } }, select: { id: true, name: true, active: true }, orderBy: { name: 'asc' } }),
+      prisma.remainingFoodRecord.findMany({ where: { ...where, createdAt: { gte: rangeStart, lt: rangeEnd } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * 25, take: 26 }),
+      prisma.menuItem.findMany({ where: { category: { shopId } }, select: { id: true, name: true, active: true, imageUrl: true }, orderBy: { name: 'asc' } }),
     ]);
-    ok(res, { records: records.slice(0, 25), hasMore: records.length > 25, menu });
+    const submitters = await prisma.user.findMany({ where: { id: { in: [...new Set(records.map((record) => record.recordedById))] } }, select: { id: true, fullName: true } });
+    const submitterMap = new Map(submitters.map((submitter) => [submitter.id, submitter.fullName]));
+    const menuMap = new Map(menu.map((item) => [item.id, item]));
+    const enriched = records.slice(0, 25).map((record) => ({ ...record, menuItem: record.menuItemId ? menuMap.get(record.menuItemId) ?? null : null, submittedByName: submitterMap.get(record.recordedById) ?? 'Unknown employee' }));
+    ok(res, { records: enriched, hasMore: records.length > 25, menu, date: dateKey, timezone, submitted: enriched.length > 0 });
   } catch (error) { next(error); }
 });
-
-operationsRouter.post('/:shopId/remaining-food', requireRole('MANAGER', 'KITCHEN_STAFF', 'WAITER', 'CASHIER'), requireShop, async (req, res, next) => {
+operationsRouter.post('/:shopId/remaining-food', requireRole('KITCHEN_STAFF', 'WAITER', 'CASHIER'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const input = z.object({ menuItemId: z.string().min(1).max(191), prepared: portionQuantity, sold: portionQuantity, wasted: portionQuantity, actual: portionQuantity }).strict().parse(req.body);
@@ -226,7 +285,6 @@ operationsRouter.post('/:shopId/remaining-food', requireRole('MANAGER', 'KITCHEN
     ok(res, record, 201);
   } catch (error) { next(error); }
 });
-
 operationsRouter.post('/:shopId/remaining-food/:reportId/review', requireRole('MANAGER'), requireShop, async (req, res, next) => {
   try {
     const { shopId, reportId } = routeParams(req);
@@ -305,5 +363,132 @@ operationsRouter.get('/:shopId/invoices/:invoiceId/pdf', requireRole('CASHIER', 
     document.text(`Discount: ₹${invoice.discount}`);
     document.fontSize(14).text(`Total: ₹${invoice.total}`);
     document.end();
+  } catch (error) { next(error); }
+});
+
+const stockCountSchema = z.object({
+  counts: z.array(z.object({
+    itemId: z.string().min(1).max(191).optional(),
+    name: z.string().trim().min(1).max(160).optional(),
+    unit: z.string().trim().min(1).max(20).optional(),
+    quantity: z.string().regex(/^\d{1,9}(\.\d{1,3})?$/),
+  }).refine((value) => value.itemId || (value.name && value.unit), 'Supply itemId or both name and unit')).max(500).optional().default([]),
+  remainingFood: z.array(z.object({
+    name: z.string().trim().min(1).max(160),
+    unit: z.string().trim().min(1).max(20),
+    quantity: z.string().regex(/^\d{1,9}(\.\d{1,3})?$/),
+  })).max(500).optional().default([]),
+  businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  templateName: z.string().trim().min(2).max(120).optional(),
+}).refine((value) => value.counts.length || value.remainingFood.length, 'Enter at least one stock or remaining-food quantity').strict();
+
+operationsRouter.post('/:shopId/tasks/:taskId/stock-check', requireRole('KITCHEN_STAFF', 'WAITER', 'CASHIER', 'OUTLET'), requireShop, async (req, res, next) => {
+  try {
+    const params = routeParams(req);
+    const input = stockCountSchema.parse(req.body);
+    const now = new Date();
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM TaskAssignment WHERE id = ${params.taskId} AND shopId = ${params.shopId} FOR UPDATE`;
+      const task = await tx.taskAssignment.findFirst({
+        where: { id: params.taskId, shopId: params.shopId, operationalType: 'STOCK_CHECK', ...(req.auth!.role !== 'MANAGER' ? { members: { some: { userId: req.auth!.userId } } } : {}) },
+        include: { members: true, photoEvidence: { where: { userId: req.auth!.userId }, select: { id: true } } },
+      });
+      if (!task) throw new ApiError(404, 'Stock-check task not found or not assigned to you', 'TASK_NOT_FOUND');
+      const member = task.members.find((row) => row.userId === req.auth!.userId);
+      if (!member) throw new ApiError(403, 'Task is not assigned to you', 'TASK_NOT_ASSIGNED');
+      if (['CANCELLED', 'REJECTED'].includes(task.status) || ['CANCELLED', 'REJECTED'].includes(member.status)) throw new ApiError(409, 'This stock-check assignment is cancelled', 'TASK_CANCELLED');
+      if (['AWAITING_APPROVAL','OVERDUE'].includes(task.status) || ['AWAITING_APPROVAL','OVERDUE'].includes(member.status)) throw new ApiError(409, 'This stock check is closed', 'TASK_CLOSED');
+      if (member.status === 'COMPLETED' || task.status === 'COMPLETED') throw new ApiError(409, 'This stock check is already completed', 'TASK_COMPLETED');
+      if (task.scheduledStart > now) throw new ApiError(409, 'Stock check is not active yet', 'TASK_NOT_STARTED');
+      if (task.scheduledEnd <= now) throw new ApiError(409, 'Task deadline passed; ask your manager to extend it', 'TASK_DEADLINE_PASSED');
+      if (task.photoRequired && task.photoEvidence.length < Math.max(1, task.requiredPhotoCount)) throw new ApiError(400, 'Required photo evidence is missing', 'PHOTO_REQUIRED');
+
+      let category = await tx.inventoryCategory.findFirst({ where: { shopId: params.shopId, name: 'Stock check items' } });
+      if (!category) category = await tx.inventoryCategory.create({ data: { shopId: params.shopId, name: 'Stock check items' } });
+
+      const normalizedCounts: Array<{ itemId: string; name: string; unit: string; quantity: string }> = [];
+      for (const count of input.counts) {
+        let item = count.itemId
+          ? await tx.inventoryItem.findFirst({ where: { id: count.itemId, shopId: params.shopId } })
+          : await tx.inventoryItem.findFirst({ where: { shopId: params.shopId, name: count.name } });
+        if (!item && count.name && count.unit) {
+          item = await tx.inventoryItem.create({ data: { shopId: params.shopId, categoryId: category.id, name: count.name, unit: count.unit, quantity: '0', stockValue: '0', minimum: '0' } });
+        }
+        if (!item) throw new ApiError(404, 'Stock item not found in this shop', 'STOCK_ITEM_NOT_FOUND');
+        normalizedCounts.push({ itemId: item.id, name: item.name, unit: item.unit, quantity: count.quantity });
+      }
+
+      const ids = [...new Set(normalizedCounts.map((count) => count.itemId))];
+      if (ids.length !== normalizedCounts.length) throw new ApiError(400, 'Each inventory item may appear only once', 'STOCK_CHECK_DUPLICATE');
+      await lockStock(tx, ids);
+
+      const records = [];
+      for (const count of normalizedCounts) {
+        const item = await stockItem(tx, params.shopId, count.itemId);
+        const counted = new Prisma.Decimal(count.quantity);
+        if (counted.gte('1000000000')) throw new ApiError(400, 'Stock quantity exceeds the supported limit', 'STOCK_LIMIT');
+        const sourceId = `${params.taskId}:${item.id}:${req.auth!.userId}`;
+        const previousMovement = await tx.inventoryTransaction.findFirst({ where: { itemId: item.id, sourceType: 'stock_check', sourceId } });
+        if (previousMovement) throw new ApiError(409, 'This stock count was already submitted for the task', 'STOCK_CHECK_DUPLICATE');
+        const previousValue = item.quantity.isZero() ? null : item.stockValue;
+        const unitCost = previousValue && item.quantity.gt(0) ? previousValue.div(item.quantity) : null;
+        const valueAfter = counted.isZero() ? new Prisma.Decimal(0) : unitCost ? unitCost.times(counted).toDecimalPlaces(2) : item.stockValue ?? null;
+        await tx.inventoryItem.update({ where: { id: item.id }, data: { quantity: counted, stockValue: valueAfter } });
+        const movement = await tx.inventoryTransaction.create({ data: { itemId: item.id, userId: req.auth!.userId, type: 'STOCK_CHECK', quantity: counted, balanceAfter: counted, unitCost: unitCost?.toDecimalPlaces(9) ?? null, movementCost: null, valueAfter, sourceType: 'stock_check', sourceId, note: `Fresh count submitted for task ${params.taskId}` } });
+        await tx.auditLog.create({ data: { shopId: params.shopId, actorId: req.auth!.userId, module: 'INVENTORY', action: 'STOCK_COUNT_SUBMITTED', resourceType: 'inventory_transaction', resourceId: movement.id, requestId: String(req.headers['x-request-id']), beforeJson: { quantity: item.quantity.toString() }, afterJson: { quantity: counted.toString(), unit: item.unit } } });
+        records.push({ itemId: item.id, name: item.name, unit: item.unit, counted: counted.toString(), transactionId: movement.id });
+      }
+
+      const shop = await tx.shop.findUnique({ where: { id: params.shopId }, include: { settings: { select: { timezone: true } } } });
+      const timezone = shop?.settings?.timezone ?? shop?.timezone ?? 'Asia/Kolkata';
+      const businessDate = input.businessDate ?? new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+      const remainingRecords = [];
+      for (const food of input.remainingFood) {
+        const quantity = new Prisma.Decimal(food.quantity);
+        const record = await tx.remainingFoodRecord.create({ data: { shopId: params.shopId, taskId: params.taskId, menuItemId: null, nameSnapshot: food.name, unit: food.unit, businessDate, expected: quantity, actual: quantity, discrepancy: '0', recordedById: req.auth!.userId, reviewStatus: 'PENDING' } });
+        await tx.auditLog.create({ data: { shopId: params.shopId, actorId: req.auth!.userId, module: 'INVENTORY', action: 'REMAINING_FOOD_REPORTED', resourceType: 'remaining_food', resourceId: record.id, requestId: String(req.headers['x-request-id']), afterJson: { taskId: params.taskId, businessDate, name: food.name, unit: food.unit, quantity: food.quantity } } });
+        remainingRecords.push({ id: record.id, name: food.name, unit: food.unit, quantity: food.quantity });
+      }
+
+      if (input.templateName) {
+        const stockItems = [...normalizedCounts.map((count) => ({ name: count.name, unit: count.unit })), ...input.remainingFood.map((food) => ({ name: food.name, unit: food.unit }))];
+        const existingTemplate = await tx.taskTemplate.findFirst({ where: { shopId: params.shopId, title: input.templateName } });
+        if (existingTemplate) await tx.taskTemplate.update({ where: { id: existingTemplate.id }, data: { stockItems } });
+        else await tx.taskTemplate.create({ data: { shopId: params.shopId, title: input.templateName, operationalType: 'STOCK_CHECK', stockItems, recurrence: 'NONE' } });
+      }
+
+      const completingMember = task.members.find((row) => row.userId === req.auth!.userId);
+      if (completingMember && completingMember.status !== 'COMPLETED') {
+        await tx.taskAssignmentMember.update({ where: { id: completingMember.id }, data: { status: 'COMPLETED' } });
+        await tx.taskCompletionRecord.create({ data: { assignmentId: task.id, shopId: params.shopId, userId: req.auth!.userId } });
+        const remaining = task.members.some((row) => row.userId !== req.auth!.userId && row.status !== 'COMPLETED');
+        await tx.taskAssignment.update({ where: { id: task.id }, data: { status: remaining ? 'IN_PROGRESS' : 'COMPLETED', completedAt: remaining ? null : now } });
+      }
+
+      await tx.outboxEvent.create({ data: { type: 'inventory.updated', payload: { shopId: params.shopId, taskId: params.taskId, stockCheck: true } } });
+      await tx.outboxEvent.create({ data: { type: 'task.updated', payload: { shopId: params.shopId, taskId: params.taskId } } });
+      if (remainingRecords.length) await tx.outboxEvent.create({ data: { type: 'notification.created', payload: { shopId: params.shopId } } });
+      return { counts: records, remainingFood: remainingRecords };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    ok(res, { submitted: result.counts.length + result.remainingFood.length, ...result }, 201);
+  } catch (error) { next(error); }
+});
+operationsRouter.get('/:shopId/tasks/:taskId/stock-check/history', requireRole('KITCHEN_STAFF', 'WAITER', 'CASHIER', 'MANAGER', 'OUTLET'), requireShop, async (req, res, next) => {
+  try {
+    const { shopId, taskId } = routeParams(req);
+    const task = await prisma.taskAssignment.findFirst({
+      where: { id: taskId, shopId, operationalType: 'STOCK_CHECK', ...(!['ADMIN', 'MANAGER'].includes(req.auth!.role) ? { members: { some: { userId: req.auth!.userId } } } : {}) },
+      select: { id: true },
+    });
+    if (!task) throw new ApiError(404, 'Stock-check task not found or not assigned to you', 'TASK_NOT_FOUND');
+    const [counts, remainingFood] = await Promise.all([
+      prisma.inventoryTransaction.findMany({
+        where: { item: { shopId }, type: 'STOCK_CHECK', sourceType: 'stock_check', sourceId: { contains: `${taskId}:` } },
+        include: { item: { select: { id: true, name: true, unit: true } } },
+        orderBy: { createdAt: 'desc' }, take: 500,
+      }),
+      prisma.remainingFoodRecord.findMany({ where: { shopId, taskId }, orderBy: { createdAt: 'desc' }, take: 500 }),
+    ]);
+    ok(res, { counts: counts.map((row) => ({ id: row.id, name: row.item.name, unit: row.item.unit, quantity: row.balanceAfter.toString(), counted: row.quantity.toString(), createdAt: row.createdAt })), remainingFood });
   } catch (error) { next(error); }
 });

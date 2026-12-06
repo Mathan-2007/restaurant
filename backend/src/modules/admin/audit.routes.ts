@@ -15,7 +15,7 @@ const filter = z.object({
   branchId: z.string().max(191).optional(), actorId: z.string().max(191).optional(),
   module: z.string().trim().max(80).optional(), action: z.string().trim().max(191).optional(),
   resourceType: z.string().trim().max(80).optional(), resourceId: z.string().trim().max(191).optional(),
-  actorRole: z.enum(['ADMIN', 'MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF']).optional(),
+  actorRole: z.enum(['ADMIN', 'MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET']).optional(),
   start: timestamp.optional(), end: timestamp.optional(),
 });
 

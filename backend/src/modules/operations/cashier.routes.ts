@@ -13,7 +13,7 @@ import { postRefund } from '../accounting/sales.js';
 import { paymentTotals } from '../payments/paymentTotals.js';
 
 export const cashierRouter = Router();
-const cashierAccess = requireRole('CASHIER', 'MANAGER');
+const cashierAccess = requireRole('MANAGER');
 const reasonSchema = z.string().trim().min(3).max(500);
 
 cashierRouter.post('/:shopId/cashier-sessions/open', cashierAccess, requireShop, async (req, res, next) => {
@@ -136,7 +136,7 @@ const refundDecision = z.discriminatedUnion('decision', [
   z.object({ decision: z.literal('APPROVED'), reason: reasonSchema, payoutMethod: tenderMethod, payoutReference: z.string().trim().min(1).max(191).optional() }),
 ]);
 
-cashierRouter.post('/:shopId/refunds/:refundId/approve', requireRole('MANAGER'), requireShop, async (req, res, next) => {
+cashierRouter.post('/:shopId/refunds/:refundId/approve', requireRole('ADMIN'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const { shopId, refundId } = params;

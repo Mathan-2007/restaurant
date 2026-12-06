@@ -85,14 +85,14 @@ async function requireActiveOrderTakingAssignment(tx: Prisma.TransactionClient, 
     FROM TaskAssignment a
     INNER JOIN TaskAssignmentMember m ON m.assignmentId = a.id
     WHERE a.shopId = ${shopId}
-      AND a.operationalType = 'ORDER_TAKING'
+      AND a.operationalType IN ('ORDER_TAKING', 'SERVICE_SHIFT')
       AND a.status IN ('SCHEDULED', 'AVAILABLE', 'IN_PROGRESS')
       AND a.scheduledStart <= ${now}
       AND a.scheduledEnd > ${now}
       AND m.userId = ${userId}
       AND m.status IN ('SCHEDULED', 'AVAILABLE', 'IN_PROGRESS')
     LIMIT 1
-    FOR SHARE
+    FOR UPDATE
   `;
   if (!assignments.length) {
     throw new ApiError(403, 'You need an active ORDER_TAKING assignment to create new orders', 'ORDER_TAKING_TASK_REQUIRED');
@@ -111,11 +111,10 @@ async function assertVisitWindow(tx: Prisma.TransactionClient, shopId: string, u
   await requireActiveOrderTakingAssignment(tx, shopId, userId, now);
   const shop = await tx.shop.findFirst({ where: { id: shopId, active: true, archivedAt: null }, include: { settings: true } });
   if (!shop) throw new ApiError(404, 'Shop not found', 'SHOP_NOT_FOUND');
-  if (!shop.isOpen) throw new ApiError(409, 'The shop is closed for orders', 'SHOP_CLOSED');
+
   if (type === 'DINE_IN' ? shop.settings?.dineInAvailable === false : shop.settings?.takeawayAvailable === false) {
     throw new ApiError(409, 'This order type is disabled for the shop', 'ORDER_TYPE_DISABLED');
   }
-  if (!isWithinBranchOrderHours(shop.settings, now)) throw new ApiError(409, 'The shop is outside its order-taking hours', 'SHOP_ORDER_HOURS');
 }
 
 async function availableMenu(tx: Prisma.TransactionClient, shopId: string, ids: string[]) {
@@ -169,9 +168,8 @@ ordersRouter.post('/:shopId/visits', requireRole('WAITER', 'CASHIER'), requireSh
     const { shopId } = routeParams(req);
     const input = createVisitSchema.parse(req.body);
     const actor = req.auth!;
-    if ((actor.role === 'WAITER' && input.type !== 'DINE_IN') || (actor.role === 'CASHIER' && input.type !== 'TAKEAWAY')) {
-      throw new ApiError(403, 'Your role cannot create this visit type', 'ORDER_ROLE');
-    }
+    if (actor.role === 'WAITER' && input.type !== 'DINE_IN') throw new ApiError(403, 'Waiters can only create dine-in visits', 'ORDER_ROLE');
+    if (actor.role === 'CASHIER' && input.type !== 'DINE_IN') throw new ApiError(403, 'Cashiers can only create dine-in visits', 'ORDER_ROLE');
     const suppliedKey = req.headers['idempotency-key'];
     if (typeof suppliedKey !== 'string' || suppliedKey.length < 8 || suppliedKey.length > 200) throw new ApiError(400, 'An idempotency key is required', 'IDEMPOTENCY_REQUIRED');
     const key = hash([createVisitScope, shopId, actor.userId, suppliedKey]);
@@ -241,9 +239,8 @@ ordersRouter.post('/:shopId', requireRole('WAITER', 'CASHIER'), requireShop, asy
     const actor = req.auth!;
     const shopId = params.shopId;
     const requestId = String(req.headers['x-request-id']);
-    if ((actor.role === 'WAITER' && input.type !== 'DINE_IN') || (actor.role === 'CASHIER' && input.type !== 'TAKEAWAY')) {
-      throw new ApiError(403, 'Your role cannot create this order type', 'ORDER_ROLE');
-    }
+    if (actor.role === 'WAITER' && input.type !== 'DINE_IN') throw new ApiError(403, 'Waiters can only create dine-in orders', 'ORDER_ROLE');
+    if (actor.role === 'CASHIER' && input.type !== 'DINE_IN') throw new ApiError(403, 'Cashiers can only create dine-in orders', 'ORDER_ROLE');
     const idem = req.headers['idempotency-key'];
     if (typeof idem !== 'string' || idem.length < 8 || idem.length > 200) throw new ApiError(400, 'An idempotency key is required', 'IDEMPOTENCY_REQUIRED');
     const key = hash([createScope, shopId, actor.userId, idem]);
@@ -265,25 +262,18 @@ ordersRouter.post('/:shopId', requireRole('WAITER', 'CASHIER'), requireShop, asy
       const order = await prisma.$transaction(async (tx) => {
         await tx.idempotencyKey.create({ data: { key, scope: createScope, actorId: actor.userId, shopId, fingerprint, expiresAt: new Date(Date.now() + 86_400_000) } });
         await tx.$queryRaw`SELECT id FROM Shop WHERE id = ${shopId} FOR UPDATE`;
-        const shop = await tx.shop.findFirst({ where: { id: shopId, active: true }, include: { settings: true } });
+        const shop = await tx.shop.findFirst({ where: { id: shopId, active: true, archivedAt: null }, include: { settings: true } });
         if (!shop) throw new ApiError(404, 'Shop not found', 'SHOP_NOT_FOUND');
-        if (!shop.isOpen) throw new ApiError(409, 'The shop is closed for orders', 'SHOP_CLOSED');
+
         const now = new Date();
         await requireActiveOrderTakingAssignment(tx, shopId, actor.userId, now);
         const settings = shop.settings;
         if (input.type === 'DINE_IN' ? settings?.dineInAvailable === false : settings?.takeawayAvailable === false) {
           throw new ApiError(409, 'This order type is disabled for the shop', 'ORDER_TYPE_DISABLED');
         }
-        if (settings?.orderStartTime && settings.orderEndTime) {
-          const now = localOrderTime(settings.timezone);
-          const start = settings.orderStartTime;
-          const end = settings.orderEndTime;
-          const isWithinHours = start === end || (start < end ? now >= start && now < end : now >= start || now < end);
-          if (!isWithinHours) throw new ApiError(409, 'The shop is outside its order-taking hours', 'SHOP_ORDER_HOURS');
-        }
         let visit: { id: string; type: 'DINE_IN' | 'TAKEAWAY'; status: 'OPEN' | 'CANCELLED'; customerName: string; customerPhone: string; seatingReference: string | null } | null = null;
         if (input.visitId) {
-          await tx.$queryRaw`SELECT id FROM CustomerVisit WHERE id = ${input.visitId} AND shopId = ${shopId} FOR SHARE`;
+          await tx.$queryRaw`SELECT id FROM CustomerVisit WHERE id = ${input.visitId} AND shopId = ${shopId} FOR UPDATE`;
           visit = await tx.customerVisit.findFirst({ where: { id: input.visitId, shopId } });
           if (!visit || visit.status !== 'OPEN') throw new ApiError(404, 'Open customer visit not found', 'CUSTOMER_VISIT_NOT_FOUND');
           if (visit.type !== input.type) throw new ApiError(409, 'Order type must match the customer visit', 'CUSTOMER_VISIT_TYPE');
@@ -326,7 +316,7 @@ function lineSnapshot(item: OrderItem) {
   return { id: item.id, menuItemId: item.menuItemId, name: item.nameSnapshot, quantity: item.quantity, unitPrice: item.unitPrice.toString(), lineTotal: item.lineTotal.toString(), instructions: item.instructions };
 }
 
-ordersRouter.patch('/:shopId/:orderId', requireRole('WAITER', 'CASHIER', 'MANAGER'), requireShop, async (req, res, next) => {
+ordersRouter.patch('/:shopId/:orderId', requireRole('WAITER', 'CASHIER'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const input = editSchema.parse(req.body);
@@ -343,8 +333,9 @@ ordersRouter.patch('/:shopId/:orderId', requireRole('WAITER', 'CASHIER', 'MANAGE
       await tx.idempotencyKey.create({ data: { key, scope: editScope, actorId: actor.userId, shopId, fingerprint, expiresAt: new Date(Date.now() + 86_400_000) } });
       await lockOrder(tx, shopId, orderId);
       const order = await tx.order.findUniqueOrThrow({ where: { id: orderId }, include: listInclude });
-      if (actor.role === 'WAITER' && (order.type !== 'DINE_IN' || order.createdById !== actor.userId)) throw new ApiError(403, 'You cannot edit this order', 'ORDER_ROLE');
-      if (actor.role === 'CASHIER' && (order.type !== 'TAKEAWAY' || order.createdById !== actor.userId)) throw new ApiError(403, 'You cannot edit this order', 'ORDER_ROLE');
+      if (actor.role === 'WAITER' && order.type !== 'DINE_IN') throw new ApiError(403, 'Waiters can only edit dine-in orders', 'ORDER_ROLE');
+      if (actor.role === 'CASHIER' && order.type !== 'DINE_IN') throw new ApiError(403, 'Cashiers can only edit dine-in orders here', 'ORDER_ROLE');
+      await requireActiveOrderTakingAssignment(tx, shopId, actor.userId, new Date());
       if (order.version !== input.version) throw new ApiError(409, 'The order changed. Refresh and retry.', 'OPTIMISTIC_CONFLICT');
       const editable = ['SUBMITTED', 'ACCEPTED', 'PREPARING', 'PARTIALLY_READY'].includes(order.status) || (order.type === 'TAKEAWAY' && order.status === 'AWAITING_PAYMENT');
       if (!editable || order.payments.length || await tx.invoice.count({ where: { orderId } })) throw new ApiError(409, 'This order can no longer be edited', 'ORDER_EDIT_NOT_ALLOWED');

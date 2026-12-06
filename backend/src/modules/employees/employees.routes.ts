@@ -51,7 +51,7 @@ const employeeSchema = z.object({
   fullName: z.string().trim().min(2).max(100),
   email: z.email().transform((value) => value.toLowerCase()),
   phone: z.string().trim().max(20).optional(),
-  role: z.enum(['MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF']),
+  role: z.enum(['MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET']),
   shopIds: z.array(z.string().min(1)).min(1).max(20),
   password: z.string().min(12).max(128).optional(),
 });
@@ -78,7 +78,7 @@ employeesRouter.get('/:shopId', requireShop, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-employeesRouter.post('/:shopId', requireShop, async (req, res, next) => {
+employeesRouter.post('/:shopId', requireRole('ADMIN'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const input = employeeSchema.parse(req.body);
@@ -103,9 +103,9 @@ employeesRouter.post('/:shopId', requireShop, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-const updateSchema = z.object({ fullName: z.string().trim().min(2).max(100).optional(), phone: z.string().trim().max(20).optional(), role: z.enum(['MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF']).optional(), status: z.enum(['ACTIVE', 'INACTIVE', 'LOCKED']).optional(), shopIds: z.array(z.string()).optional() });
+const updateSchema = z.object({ fullName: z.string().trim().min(2).max(100).optional(), phone: z.string().trim().max(20).optional(), role: z.enum(['MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF', 'OUTLET']).optional(), status: z.enum(['ACTIVE', 'INACTIVE', 'LOCKED']).optional(), shopIds: z.array(z.string()).optional() });
 
-employeesRouter.patch('/:shopId/:userId', requireShop, async (req, res, next) => {
+employeesRouter.patch('/:shopId/:userId', requireRole('ADMIN'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const input = updateSchema.parse(req.body);
@@ -137,7 +137,7 @@ employeesRouter.patch('/:shopId/:userId', requireShop, async (req, res, next) =>
   } catch (error) { next(error); }
 });
 
-employeesRouter.post('/:shopId/:userId/reset-password', requireShop, async (req, res, next) => {
+employeesRouter.post('/:shopId/:userId/reset-password', requireRole('ADMIN'), requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
     const input = z.object({ password: z.string().min(12).max(128) }).parse(req.body);
@@ -160,6 +160,18 @@ employeesRouter.post('/:shopId/:userId/reset-password', requireShop, async (req,
 employeesRouter.get('/:shopId/:userId/activity', requireShop, async (req, res, next) => {
   try {
     const params = routeParams(req);
+    if (req.query.summary === 'true') {
+      const [tasks, shifts] = await Promise.all([
+        prisma.taskAssignmentMember.findMany({
+          where: { userId: params.userId, assignment: { shopId: params.shopId } },
+          select: { id: true, userId: true, status: true, assignment: { select: { id: true, title: true, status: true, scheduledStart: true, scheduledEnd: true, operationalType: true } } },
+          orderBy: [{ assignment: { scheduledStart: 'desc' } }, { id: 'desc' }], take: 100,
+        }),
+        prisma.shift.findMany({ where: { userId: params.userId, shopId: params.shopId }, select: { id: true, name: true, startsAt: true, endsAt: true }, orderBy: { startsAt: 'desc' }, take: 100 }),
+      ]);
+      ok(res, { audit: [], tasks, shifts });
+      return;
+    }
     const [audit, tasks, shifts] = await Promise.all([
       prisma.auditLog.findMany({ where: { actorId: params.userId, shopId: params.shopId }, orderBy: { createdAt: 'desc' }, take: 100 }),
       prisma.taskAssignmentMember.findMany({ where: { userId: params.userId, assignment: { shopId: params.shopId } }, include: { assignment: true }, orderBy: { id: 'desc' }, take: 100 }),
