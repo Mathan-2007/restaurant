@@ -428,6 +428,7 @@ ordersRouter.post('/:shopId/:orderId/status', requireShop, async (req, res, next
     const updated = await prisma.$transaction(async (tx) => {
       await lockOrder(tx, shopId, orderId);
       const order = await tx.order.findUniqueOrThrow({ where: { id: orderId }, include: { payments: collectedPaymentSelection, items: true } });
+      if(input.status==='CANCELLED' && await tx.payment.count({where:{orderId,status:'PENDING'}})) throw new ApiError(409,'Resolve pending payment first','PAYMENT_PENDING');
       assertServiceTransition(order, input.status, actor.role, actor.userId, isFullyFunded(order), order.confirmedTotal?.gt(0) ?? (order.payments.length > 0));
       const value = await tx.order.update({ where: { id: orderId }, data: { status: input.status, statusHistory: { create: { status: input.status, changedById: actor.userId } } } });
       if (input.status === 'COMPLETED') await recognizeSale(tx, order, actor.userId, value.updatedAt);

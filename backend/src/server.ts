@@ -1,3 +1,4 @@
+import { enqueuePush, processPushQueue } from './jobs/pushNotifications.js';
 import http from 'node:http';
 import { Server as SocketServer } from 'socket.io';
 import { app } from './app.js';
@@ -51,7 +52,8 @@ const outboxTimer = setInterval(async () => {
       for (const event of events) {
         try {
           const payload = event.payload as { shopId?: string };
-          await publishShopEvent(io, event.type, event.id, payload);
+          await enqueuePush(event);
+          if(!event.type.startsWith('push.')) await publishShopEvent(io, event.type, event.id, payload);
           await prisma.outboxEvent.update({ where: { id: event.id }, data: { processedAt: new Date(), attempts: { increment: 1 } } });
         } catch (error) {
           const failure = await prisma.outboxEvent.updateMany({ where: { id: event.id, processedAt: null }, data: { attempts: { increment: 1 } } });
@@ -63,11 +65,15 @@ const outboxTimer = setInterval(async () => {
   finally { delivering = false; }
 }, 5 * 1000);
 
+let pushing=false;
+const pushTimer=setInterval(async()=>{if(pushing)return;pushing=true;try{await processPushQueue();}catch{logger.warn('Push worker temporarily failed');}finally{pushing=false;}},10000);
+
 async function shutdown(signal: string) {
   logger.info({ signal }, 'Graceful shutdown started');
   clearInterval(recurringTimer);
   clearInterval(printTimer);
   clearInterval(outboxTimer);
+  clearInterval(pushTimer);
   server.close(async () => { await io.close(); await prisma.$disconnect(); process.exit(0); });
   setTimeout(() => process.exit(1), 10_000).unref();
 }

@@ -35,6 +35,9 @@ const corsOptions: CorsOptions = {
 };
 
 app.disable('x-powered-by');
+// Task and other authenticated JSON records must not become stale conditional 304 responses.
+app.disable('etag');
+app.use('/api', (_req, res, next) => { res.setHeader('Cache-Control', 'private, no-store'); next(); });
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cors(corsOptions));
 app.use((req, res, next) => {

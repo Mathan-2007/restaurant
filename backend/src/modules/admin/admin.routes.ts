@@ -1,3 +1,4 @@
+import { requireAdminAuthority, OWNER_EMAIL } from '../../utils/adminAuthority.js';
 import { Router } from 'express';
 import argon2 from 'argon2';
 import { z } from 'zod';
@@ -166,6 +167,17 @@ adminRouter.post('/branches/:branchId/archive', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+adminRouter.get('/branches/:branchId/deletion-blockers', async (req,res,next)=>{
+  try {
+    const shopId=req.params.branchId;
+    const [orders,tasks,payments,refunds]=await Promise.all([
+      prisma.order.findMany({where:{shopId,status:{notIn:['PAID','COMPLETED','CANCELLED','DRAFT']}},select:{id:true,orderNumber:true,status:true,total:true,confirmedTotal:true,payments:{where:{status:{in:['SUCCEEDED','PARTIALLY_REFUNDED','PENDING']}},select:{id:true,status:true},take:1}},take:100}),
+      prisma.taskAssignment.findMany({where:{shopId,status:{notIn:['COMPLETED','CANCELLED','REJECTED']},OR:[{scheduledEnd:{gt:new Date()}},{status:'AWAITING_APPROVAL'}]},select:{id:true,title:true,status:true},take:100}),
+      prisma.payment.count({where:{shopId,status:'PENDING'}}),prisma.refund.count({where:{shopId,status:'PENDING'}})
+    ]);
+    ok(res,{orders:orders.map(({payments,confirmedTotal,...order})=>({...order,canCancel:!payments.length && !(confirmedTotal?.gt(0))})),tasks,payments,refunds});
+  }catch(error){next(error);}
+});
 const deletionReason = z.object({ reason: z.string().trim().min(3).max(500) }).strict();
 
 /** Remove a branch from operations without cascading away historical records. */
@@ -186,7 +198,7 @@ adminRouter.delete('/branches/:branchId', async (req, res, next) => {
         tx.refund.count({ where: { shopId: branchId, status: 'PENDING' } }),
         tx.taskAssignment.count({ where: { shopId: branchId, status: { notIn: ['COMPLETED', 'CANCELLED', 'REJECTED'] }, OR: [{ scheduledEnd: { gt: now } }, { status: 'AWAITING_APPROVAL' }] } }),
       ]);
-      const unresolved = [orders && `${orders} orders`, payments && `${payments} payments`, refunds && `${refunds} refunds`, tasks && `${tasks} current/upcoming tasks`].filter(Boolean).join(', ');
+      const unresolved = [orders && `${orders} order${orders === 1 ? '' : 's'}`, payments && `${payments} payment${payments === 1 ? '' : 's'}`, refunds && `${refunds} refund${refunds === 1 ? '' : 's'}`, tasks && `${tasks} current/upcoming tasks`].filter(Boolean).join(', ');
       if (unresolved) throw new ApiError(409, `Resolve ${unresolved} before deleting this branch.`, 'BRANCH_UNRESOLVED');
       await tx.shop.update({ where: { id: branchId }, data: { active: false, isOpen: false, archivedAt: before.archivedAt ?? now, deletedAt: now } });
       await tx.taskSchedule.updateMany({ where: { shopId: branchId, active: true }, data: { active: false } });
@@ -260,7 +272,6 @@ adminRouter.post('/branches/:branchId/assign-employee', async (req, res, next) =
       if (employee.role.name !== 'MANAGER' && assignments.length) throw new ApiError(409, 'Employee is already assigned to another branch', 'EMPLOYEE_ALREADY_ASSIGNED');
       if (employee.role.name === 'MANAGER') await tx.managerShopAssignment.create({ data: { userId, shopId: branchId } });
       else await tx.employeeShopAssignment.create({ data: { userId, shopId: branchId } });
-      await tx.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
       await audit(req, branchId, 'EMPLOYEE_BRANCH_ASSIGNED', 'USERS', 'user', userId, { shopIds: assignments.map(row => row.shopId) }, { shopIds: [...assignments.map(row => row.shopId), branchId] }, 'Assign existing employee to branch', tx);
       return tx.user.findUniqueOrThrow({ where: { id: userId }, select: branchEmployeeSelect });
     }, { maxWait: 15_000, timeout: 30_000 });
@@ -295,7 +306,7 @@ adminRouter.get('/users', async (req, res, next) => {
           profile: true,
           employeeAssignments: { include: { shop: true } },
           managerAssignments: { include: { shop: true } },
-          sessions: { where: { revokedAt: null, expiresAt: { gt: new Date() } }, select: { expiresAt: true, createdAt: true, userAgent: true, ipAddress: true } },
+          sessions: { where: { revokedAt: null, mobileAccessHash: {not:null} }, select: { expiresAt: true, createdAt: true, userAgent: true }, },
         },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * take,
@@ -311,6 +322,8 @@ const adminUserSchema = z.object({ fullName: z.string().trim().min(2).max(100), 
 adminRouter.post('/users', async (req, res, next) => {
   try {
     const input = adminUserSchema.parse(req.body);
+    if (input.email === OWNER_EMAIL) throw new ApiError(403,'The Super Admin identity is reserved','OWNER_PROTECTED');
+    await requireAdminAuthority(prisma,req.auth!.userId,undefined,input.role);
     if (await prisma.user.findUnique({ where: { email: input.email } })) throw new ApiError(409, 'Email already exists', 'EMAIL_EXISTS');
     const role = await prisma.role.findUnique({ where: { name: input.role } });
     if (!role) throw new ApiError(400, 'Invalid role', 'INVALID_ROLE');
@@ -337,6 +350,7 @@ adminRouter.patch('/users/:userId', async (req, res, next) => {
       await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${req.params.userId} FOR UPDATE`;
       const before = await tx.user.findUnique({ where: { id: req.params.userId }, select: { ...safeUserFields, deletedAt: true, employeeAssignments: true, managerAssignments: true } });
       if (!before || before.deletedAt) throw new ApiError(404, 'User not found', 'USER_NOT_FOUND');
+      await requireAdminAuthority(tx,req.auth!.userId,before,input.role);
       const roleName = input.role ?? before.role.name;
       const roleChanged = roleName !== before.role.name;
       if (before.role.name === 'ADMIN' && before.status === 'ACTIVE' && !before.archivedAt
@@ -354,7 +368,7 @@ adminRouter.patch('/users/:userId', async (req, res, next) => {
         data: { fullName: input.fullName, phone: input.phone, status: input.status, forcePasswordChange: input.forcePasswordChange, role: roleChanged ? { connect: { name: roleName } } : undefined },
         select: safeUserFields,
       });
-      if (roleChanged || input.shopIds || input.status !== undefined || input.forcePasswordChange !== undefined) {
+      if (input.status !== undefined && input.status !== 'ACTIVE') {
         await tx.session.updateMany({ where: { userId: before.id, revokedAt: null }, data: { revokedAt: new Date() } });
       }
       await audit(req, input.shopIds?.[0] || null, 'USER_UPDATED', 'USERS', 'user', before.id, before, input, input.reason, tx);
@@ -376,6 +390,7 @@ adminRouter.delete('/users/:userId', async (req, res, next) => {
       await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${userId} FOR UPDATE`;
       const before = await tx.user.findUnique({ where: { id: userId }, select: { ...safeUserFields, deletedAt: true, employeeAssignments: true, managerAssignments: true } });
       if (!before) throw new ApiError(404, 'User not found', 'USER_NOT_FOUND');
+      await requireAdminAuthority(tx,req.auth!.userId,before);
       if (before.deletedAt) return { id: userId, deleted: true };
       if (before.role.name === 'ADMIN' && before.status === 'ACTIVE' && !before.archivedAt) {
         const activeAdmins = await tx.user.count({ where: { role: { name: 'ADMIN' }, status: 'ACTIVE', archivedAt: null } });
@@ -383,7 +398,7 @@ adminRouter.delete('/users/:userId', async (req, res, next) => {
       }
       const now = new Date();
       await tx.user.update({ where: { id: userId }, data: { status: 'INACTIVE', archivedAt: before.archivedAt ?? now, deletedAt: now, shopId: null } });
-      await tx.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: now } });
+      await tx.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: now, pushToken:null } });
       await tx.employeeShopAssignment.deleteMany({ where: { userId } });
       await tx.managerShopAssignment.deleteMany({ where: { userId } });
       await audit(req, null, 'USER_DELETED', 'USERS', 'user', userId, before, { status: 'INACTIVE', deletedAt: now.toISOString() }, reason, tx);
@@ -398,9 +413,10 @@ adminRouter.post('/users/:userId/revoke-sessions', async (req, res, next) => {
     const input = z.object({ reason: z.string().trim().min(3).max(500) }).parse(req.body);
     const result = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${req.params.userId} FOR UPDATE`;
-      const user = await tx.user.findUnique({ where: { id: req.params.userId }, select: { id: true, deletedAt: true } });
+      const user = await tx.user.findUnique({ where: { id: req.params.userId }, select: { id: true, deletedAt: true, email:true, role:{select:{name:true}} } });
       if (!user || user.deletedAt) throw new ApiError(404, 'User not found', 'USER_NOT_FOUND');
-      const revoked = await tx.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
+      await requireAdminAuthority(tx,req.auth!.userId,user);
+      const revoked = await tx.session.updateMany({ where: { userId: user.id, revokedAt: null, mobileAccessHash:{not:null} }, data: { revokedAt: new Date(),pushToken:null } });
       await audit(req, null, 'SESSIONS_REVOKED', 'SECURITY', 'user', user.id, undefined, { count: revoked.count }, input.reason, tx);
       return revoked.count;
     });
@@ -416,8 +432,9 @@ adminRouter.post('/users/:userId/reset-password', async (req, res, next) => {
     const passwordHash = await argon2.hash(password, { type: argon2.argon2id });
     await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${req.params.userId} FOR UPDATE`;
-      const user = await tx.user.findUnique({ where: { id: req.params.userId }, select: { id: true, deletedAt: true } });
+      const user = await tx.user.findUnique({ where: { id: req.params.userId }, select: { id: true, deletedAt: true, email:true, role:{select:{name:true}} } });
       if (!user || user.deletedAt) throw new ApiError(404, 'User not found', 'USER_NOT_FOUND');
+      await requireAdminAuthority(tx,req.auth!.userId,user);
       await tx.user.update({ where: { id: user.id }, data: { passwordHash, forcePasswordChange: true, failedLoginAttempts: 0, lockoutEnd: null } });
       await tx.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
       await audit(req, null, 'ADMIN_PASSWORD_RESET', 'SECURITY', 'user', user.id, undefined, { forcePasswordChange: true }, reason, tx);
@@ -426,6 +443,15 @@ adminRouter.post('/users/:userId/reset-password', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+adminRouter.get('/push-status', async (_req,res,next)=>{
+  try{
+    const [registered,recent]=await Promise.all([
+      prisma.session.count({where:{pushToken:{not:null},revokedAt:null,mobileAccessHash:{not:null},user:{status:'ACTIVE',archivedAt:null}}}),
+      prisma.pushDelivery.findMany({select:{kind:true,shopId:true,resourceId:true,status:true,errorCode:true,attempts:true,createdAt:true,updatedAt:true},orderBy:{createdAt:'desc'},take:50})
+    ]);
+    ok(res,{registered,recent});
+  }catch(error){next(error);}
+});
 adminRouter.get('/permissions', async (_req, res, next) => {
   try {
     const permissions = await prisma.permission.findMany({ orderBy: [{ roleName: 'asc' }, { module: 'asc' }, { action: 'asc' }] });
@@ -747,7 +773,7 @@ adminRouter.get('/system-health', async (_req, res, next) => {
     await prisma.$queryRaw`SELECT 1`;
     const databaseLatencyMs = Math.round(performance.now() - databaseCheckStarted);
     const [activeSessions, pendingPrintJobs, failedPrintJobs, pendingOutbox, stalledOutboxEvents, oldestPendingEvent, auditEvents] = await Promise.all([
-      prisma.session.count({ where: { revokedAt: null, expiresAt: { gt: new Date() } } }),
+      prisma.session.count({ where: { revokedAt: null, mobileAccessHash: {not:null} } }),
       prisma.printJob.count({ where: { status: 'PENDING' } }),
       prisma.printJob.count({ where: { status: 'FAILED' } }),
       prisma.outboxEvent.count({ where: { processedAt: null, attempts: { lt: 10 } } }),

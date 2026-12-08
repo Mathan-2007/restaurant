@@ -243,6 +243,10 @@ model Session {
   expiresAt     DateTime
   revokedAt     DateTime?
   csrfTokenHash String
+  // Mobile session ID hashes the renewal credential; access hash rotates.
+  mobileAccessHash String? @unique
+  pushToken String? @unique
+  pushDeliveries PushDelivery[]
   userAgent     String?
   ipAddress     String?
   createdAt     DateTime  @default(now())
@@ -1241,4 +1245,25 @@ model PaymentReference {
 
   @@unique([scope, normalized])
   @@index([paymentId])
+}
+
+model PushDelivery {
+  id String @id @default(cuid())
+  eventId String
+  sessionId String
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  shopId String
+  resourceId String
+  kind String
+  status String @default("PENDING")
+  attempts Int @default(0)
+  nextAttemptAt DateTime @default(now())
+  ticketId String?
+  tokenHash String? @db.Char(64)
+  errorCode String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([eventId, sessionId])
+  @@index([status, nextAttemptAt])
 }

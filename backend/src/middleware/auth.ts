@@ -11,7 +11,7 @@ function authorizeSession(allowPasswordChange: boolean): RequestHandler {
     try {
       const id = sessionTokenFromRequest(req);
       if (!id) throw new ApiError(401, 'Authentication required', 'AUTH_REQUIRED');
-      const session = await findActiveSession(id);
+      const session = await findActiveSession(id, typeof req.cookies?.sid !== 'string' && typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer '));
       if (!session) throw new ApiError(401, 'Session is invalid or expired', 'SESSION_INVALID');
       if (session.user.forcePasswordChange && !allowPasswordChange) throw new ApiError(403, 'Change your password to continue', 'PASSWORD_CHANGE_REQUIRED');
       req.auth = { userId: session.userId, role: session.user.role.name, sessionId: session.id };

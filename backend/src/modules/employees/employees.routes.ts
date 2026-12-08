@@ -1,3 +1,4 @@
+import { OWNER_EMAIL } from '../../utils/adminAuthority.js';
 import { routeParams } from '../../utils/routeParams.js';
 import { Router } from 'express';
 import argon2 from 'argon2';
@@ -82,6 +83,7 @@ employeesRouter.post('/:shopId', requireRole('ADMIN'), requireShop, async (req, 
   try {
     const params = routeParams(req);
     const input = employeeSchema.parse(req.body);
+    if(input.email===OWNER_EMAIL) throw new ApiError(403,'The Super Admin identity is reserved','OWNER_PROTECTED');
     if (req.auth!.role !== 'ADMIN' && input.role === 'MANAGER') throw new ApiError(403, 'Only administrators can create managers', 'FORBIDDEN_ROLE');
     const unauthorizedShop = req.auth!.role === 'ADMIN' ? [] : await prisma.managerShopAssignment.findMany({ where: { userId: req.auth!.userId, shopId: { in: input.shopIds } }, select: { shopId: true } });
     if (req.auth!.role !== 'ADMIN' && unauthorizedShop.length !== new Set(input.shopIds).size) throw new ApiError(403, 'Cannot assign employees to an unauthorized shop', 'SHOP_FORBIDDEN');
@@ -114,7 +116,7 @@ employeesRouter.patch('/:shopId/:userId', requireRole('ADMIN'), requireShop, asy
       const user = await tx.user.findUnique({ where: { id: params.userId }, select: { ...safeUserFields, employeeAssignments: true, managerAssignments: true } });
       if (!user) throw new ApiError(404, 'Employee not found', 'EMPLOYEE_NOT_FOUND');
       const existingShops = assignedShopIds(user);
-      if (user.role.name === 'ADMIN' || !existingShops.includes(params.shopId)
+      if (user.email.toLowerCase()===OWNER_EMAIL || user.role.name === 'ADMIN' || !existingShops.includes(params.shopId)
         || (req.auth!.role !== 'ADMIN' && (user.role.name === 'MANAGER' || input.role === 'MANAGER'))) {
         throw new ApiError(403, 'Employee is outside your management scope', 'EMPLOYEE_SHOP_FORBIDDEN');
       }
@@ -129,7 +131,7 @@ employeesRouter.patch('/:shopId/:userId', requireRole('ADMIN'), requireShop, asy
         await replaceUserShops(tx, user.id, role, shopIds);
       }
       const value = await tx.user.update({ where: { id: user.id }, data: { fullName: input.fullName, phone: input.phone, status: input.status, role: roleChanged ? { connect: { name: role } } : undefined }, select: safeUserFields });
-      if (input.status !== undefined || input.shopIds || roleChanged) await tx.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
+      if (input.status !== undefined && input.status !== 'ACTIVE') await tx.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
       await tx.auditLog.create({ data: { shopId: params.shopId, actorId: req.auth!.userId, action: 'EMPLOYEE_UPDATED', resourceType: 'user', resourceId: user.id, requestId: String(req.headers['x-request-id']), beforeJson: { role: user.role.name, status: user.status, fullName: user.fullName }, afterJson: input } });
       return value;
     });
@@ -146,7 +148,7 @@ employeesRouter.post('/:shopId/:userId/reset-password', requireRole('ADMIN'), re
       await tx.$queryRaw`SELECT id FROM \`User\` WHERE id = ${params.userId} FOR UPDATE`;
       const user = await tx.user.findUnique({ where: { id: params.userId }, select: { ...safeUserFields, employeeAssignments: true, managerAssignments: true } });
       if (!user) throw new ApiError(404, 'Employee not found', 'EMPLOYEE_NOT_FOUND');
-      if (!assignedShopIds(user).includes(params.shopId) || user.role.name === 'ADMIN' || (user.role.name === 'MANAGER' && req.auth!.role !== 'ADMIN')) {
+      if (user.email.toLowerCase()===OWNER_EMAIL || !assignedShopIds(user).includes(params.shopId) || user.role.name === 'ADMIN' || (user.role.name === 'MANAGER' && req.auth!.role !== 'ADMIN')) {
         throw new ApiError(403, 'Employee is outside your management scope', 'EMPLOYEE_SHOP_FORBIDDEN');
       }
       await tx.user.update({ where: { id: user.id }, data: { passwordHash, forcePasswordChange: true } });

@@ -34,14 +34,26 @@ describe('admin deletion', () => {
     const result = await invoke('/users/u');
     expect(result.status, JSON.stringify(result.body)).toBe(200); expect(result.body.data).toEqual({ id: 'u', deleted: true });
     expect(tx.user.update).toHaveBeenCalledWith({ where: { id: 'u' }, data: { status: 'INACTIVE', archivedAt: expect.any(Date), deletedAt: expect.any(Date), shopId: null } });
-    expect(tx.session.updateMany).toHaveBeenCalledWith({ where: { userId: 'u', revokedAt: null }, data: { revokedAt: expect.any(Date) } });
+    expect(tx.session.updateMany).toHaveBeenCalledWith({ where: { userId: 'u', revokedAt: null }, data: { revokedAt: expect.any(Date), pushToken:null } });
     for (const d of [tx.employeeShopAssignment, tx.managerShopAssignment]) expect(d.deleteMany).toHaveBeenCalledWith({ where: { userId: 'u' } });
     expect(tx.auditLog.create.mock.calls[0][0].data).toMatchObject({ action: 'USER_DELETED', resourceId: 'u', reason: 'No longer required' });
   });
   it('protects self and last active administrator', async () => {
     expect((await invoke('/users/admin')).body.error.code).toBe('SELF_DELETE');
-    tx.user.findUnique.mockResolvedValue({ ...employee, role: { name: 'ADMIN' } });
+    tx.user.findUnique.mockResolvedValueOnce({ ...employee, role: { name: 'ADMIN' } }).mockResolvedValueOnce({ ...employee, email:'mathan007.2007@gmail.com', googleSubject:'verified-owner',googleEmailVerified:true,role:{name:'ADMIN'} });
     expect((await invoke('/users/u')).body.error.code).toBe('LAST_ADMIN'); expect(tx.user.update).not.toHaveBeenCalled();
+  });
+  it('revoke device leaves account active, clears push registration, protects admins and owner',async()=>{
+    const revoke=()=>request(app).post('/api/admin/users/u/revoke-sessions').set('Authorization','Bearer '+token).set('X-CSRF-Token',csrf).send({reason:'Lost phone'});
+    tx.session.updateMany.mockResolvedValue({count:1});
+    expect((await revoke()).status).toBe(200);
+    expect(tx.session.updateMany).toHaveBeenCalledWith({where:{userId:'u',revokedAt:null,mobileAccessHash:{not:null}},data:{revokedAt:expect.any(Date),pushToken:null}});
+    expect(tx.user.update).not.toHaveBeenCalled();
+    tx.user.findUnique.mockResolvedValue({...employee,role:{name:'ADMIN'}});
+    expect((await revoke()).body.error.code).toBe('SUPER_ADMIN_REQUIRED');
+    tx.user.findUnique.mockResolvedValue({...employee,email:'mathan007.2007@gmail.com',role:{name:'ADMIN'}});
+    expect((await revoke()).body.error.code).toBe('OWNER_PROTECTED');
+    expect(tx.session.updateMany).toHaveBeenCalledTimes(1);
   });
   it.each(['order', 'payment', 'refund', 'taskAssignment'])('blocks unresolved %s', async (model) => {
     tx[model].count.mockResolvedValue(1);

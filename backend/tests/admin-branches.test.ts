@@ -74,11 +74,11 @@ describe.skipIf(!isolated)('Admin branch assignment', () => {
     expect((await admin.get(candidates('missing'))).status).toBe(404);
   });
 
-  it('adds a second branch to an existing manager and revokes stale sessions without losing previous branch', async () => {
+  it('adds a second branch to an existing manager without revoking their session or losing previous branch', async () => {
     const assigned = await assign(a, ids['manager-other']);
     expect(assigned.status, JSON.stringify(assigned.body)).toBe(200);
     expect(assigned.body.data.managerAssignments.map((row: any) => row.shopId).sort()).toEqual([a,b].sort());
-    expect(await prisma.session.count({ where: { userId: ids['manager-other'], revokedAt: null } })).toBe(0);
+    expect(await prisma.session.count({ where: { userId: ids['manager-other'], revokedAt: null } })).toBe(1);
     expect((await assign(a, ids['manager-other'])).status).toBe(200);
     expect(await prisma.auditLog.count({ where: { resourceId: ids['manager-other'], action: 'EMPLOYEE_BRANCH_ASSIGNED' } })).toBe(1);
     const roster = await admin.get('/api/admin/users').query({ branchId: a, search: tag });

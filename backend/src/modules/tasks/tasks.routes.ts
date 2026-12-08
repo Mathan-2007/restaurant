@@ -81,6 +81,8 @@ async function taskChanged(tx: Prisma.TransactionClient, shopId: string, taskId?
 }
 
 async function lockTask(tx: Prisma.TransactionClient, shopId: string, taskId: string) {
+  await tx.$queryRaw`SELECT id FROM Shop WHERE id = ${shopId} FOR UPDATE`;
+  if (!await tx.shop.findFirst({where:{id:shopId,deletedAt:null}})) throw new ApiError(409,'Branch deleted','BRANCH_DELETED');
   await tx.$queryRaw`SELECT id FROM TaskAssignment WHERE id = ${taskId} AND shopId = ${shopId} FOR UPDATE`;
   const task = await tx.taskAssignment.findFirst({ where: { id: taskId, shopId }, include: taskInclude });
   if (!task) throw new ApiError(404, 'Task not found', 'TASK_NOT_FOUND');
@@ -180,6 +182,8 @@ tasksRouter.post('/:shopId', requireRole('MANAGER'), requireShop, async (req, re
     const input = assignmentSchema.parse(req.body);
     checkWindow(input.scheduledStart, input.scheduledEnd);
     const task = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM Shop WHERE id = ${shopId} FOR UPDATE`;
+      if (!await tx.shop.findFirst({where:{id:shopId,active:true,deletedAt:null}})) throw new ApiError(409,'Branch unavailable','BRANCH_DELETED');
       const members = await taskMembers(tx, shopId, input);
       const completionMode = input.completionMode ?? (members.length > 1 ? 'COLLABORATIVE' : 'INDIVIDUAL');
       if (completionMode === 'INDIVIDUAL' && members.length !== 1) throw new ApiError(400, 'Individual assignments need one employee', 'TASK_ASSIGNMENT_SIZE');
@@ -200,6 +204,7 @@ tasksRouter.post('/:shopId', requireRole('MANAGER'), requireShop, async (req, re
       }
       const assignmentIds = assignments.map(({ id }) => id);
       await taskAudit(tx, req, 'TASK_CREATED', 'task', assignmentIds[0], { title: input.title, completionMode, assignmentIds, memberIds: members.map(({ userId }) => userId) });
+      await tx.outboxEvent.createMany({data:assignmentIds.map(taskId=>({type:'push.task.assigned',payload:{shopId,taskId}}))});
       await taskChanged(tx, shopId, assignmentIds.length === 1 ? assignmentIds[0] : undefined);
       const created = await tx.taskAssignment.findUniqueOrThrow({ where: { id: assignmentIds[0] } });
       return { ...created, createdCount: assignmentIds.length };
@@ -281,6 +286,7 @@ tasksRouter.patch('/:shopId/:taskId', requireRole('MANAGER'), requireShop, async
         ? (input.stockItems ?? (Array.isArray(task.stockItems) ? task.stockItems : undefined)) as Prisma.InputJsonValue | undefined
         : undefined;
       const value = await tx.taskAssignment.update({ where: { id: taskId }, data: { title: input.title, description: input.description, operationalType: input.operationalType, scheduledStart, scheduledEnd, completionMode, priority: input.priority, photoAllowed: input.photoAllowed ?? (input.photoRequired === undefined ? task.photoAllowed : photoRequired), photoRequired, requiredPhotoCount: photoRequired ? input.requiredPhotoCount ?? Math.max(1, task.requiredPhotoCount) : 0, approvalRequired: input.approvalRequired, stockItems }, include: taskInclude });
+      if(members) await tx.outboxEvent.create({data:{type:'push.task.assigned',payload:{shopId,taskId}}});
       await taskAudit(tx, req, 'TASK_UPDATED', 'task', taskId, JSON.parse(JSON.stringify(value)), JSON.parse(JSON.stringify(task)));
       await taskChanged(tx, shopId, taskId);
       return value;
@@ -338,6 +344,7 @@ tasksRouter.post('/:shopId/:taskId/duplicate', requireRole('MANAGER'), requireSh
       const members = await taskMembers(tx, shopId, hasTargets(input) ? input : { memberIds: task.members.map(({ userId }) => userId) });
       const completionMode = members.length > 1 ? 'COLLABORATIVE' : 'INDIVIDUAL';
       const value = await tx.taskAssignment.create({ data: { shopId, title: `${task.title.slice(0, 155)} copy`, description: task.description, operationalType: task.operationalType, scheduledStart: input.scheduledStart, scheduledEnd: input.scheduledEnd, completionMode, priority: task.priority, photoAllowed: task.photoAllowed, photoRequired: task.photoRequired, requiredPhotoCount: task.requiredPhotoCount, approvalRequired: task.approvalRequired, members: { create: members }, checklists: { create: task.checklists.map(({ label, isRequired, sortOrder }) => ({ label, isRequired, sortOrder })) } } });
+      await tx.outboxEvent.create({data:{type:'push.task.assigned',payload:{shopId,taskId:value.id}}});
       await taskAudit(tx, req, 'TASK_DUPLICATED', 'task', value.id, { sourceTaskId: taskId });
       await taskChanged(tx, shopId, value.id);
       return value;

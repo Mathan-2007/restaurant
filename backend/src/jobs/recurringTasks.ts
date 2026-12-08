@@ -26,14 +26,15 @@ export function nextOccurrence(date: Date, days: number, timezone: string) {
 export async function generateRecurringTasks(now = new Date()) {
   const schedules = await prisma.taskSchedule.findMany({
     where: { active: true, template: { active: true }, OR: [{ nextOccurrenceAt: { lte: now } }, { nextOccurrenceAt: null, startsAt: { lte: now } }] },
-    select: { id: true },
+    select: { id: true, shopId:true },
     take: 100,
     orderBy: [{ nextOccurrenceAt: 'asc' }, { startsAt: 'asc' }],
   });
   let generated = 0;
-  for (const { id } of schedules) {
+  for (const { id,shopId } of schedules) {
     try {
       generated += await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM Shop WHERE id = ${shopId} FOR UPDATE`;
         await tx.$queryRaw`SELECT id FROM TaskSchedule WHERE id = ${id} FOR UPDATE`;
         const schedule = await tx.taskSchedule.findUnique({ where: { id }, include: { template: { include: { checklists: true } } } });
         if (!schedule?.active || !schedule.template.active || !Array.isArray(schedule.memberIds)) return 0;
@@ -51,7 +52,7 @@ export async function generateRecurringTasks(now = new Date()) {
         for (let scanned = 0; start <= now && scanned < 10; scanned++) {
           const key = `${id}:${start.toISOString()}`;
           if (!await tx.taskAssignment.findUnique({ where: { occurrenceKey: key }, select: { id: true } })) {
-            await tx.taskAssignment.create({ data: {
+            const created = await tx.taskAssignment.create({ data: {
               shopId: schedule.shopId, title: schedule.template.title, description: schedule.template.description, operationalType: schedule.template.operationalType,
               scheduledStart: start, scheduledEnd: new Date(start.getTime() + duration), occurrenceKey: key,
               photoAllowed: schedule.template.photoAllowed || schedule.template.photoRequired, photoRequired: schedule.template.photoRequired, requiredPhotoCount: Math.max(schedule.template.photoRequired ? 1 : 0, schedule.template.requiredPhotoCount),
@@ -60,6 +61,7 @@ export async function generateRecurringTasks(now = new Date()) {
               members: { create: members },
               checklists: { create: schedule.template.checklists.map(({ label, isRequired, sortOrder }) => ({ label, isRequired, sortOrder })) },
             } });
+            if(created.scheduledEnd > now) await tx.outboxEvent.create({data:{type:'push.task.assigned',payload:{shopId:schedule.shopId,taskId:created.id}}});
             count++;
           }
           if (!interval) {

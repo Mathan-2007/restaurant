@@ -5,7 +5,7 @@ import { allowsBranchPermission, canAccessShop } from '../middleware/auth.js';
 import { findActiveSession, sessionKey } from '../utils/session.js';
 
 async function authorize(socket: Socket, shopId?: string) {
-  const session = await findActiveSession(socket.data.sessionId);
+  const session = await findActiveSession(socket.data.sessionId, socket.data.mobileOnly === true);
   if (!session || session.user.forcePasswordChange) {
     socket.emit('auth:revoked');
     socket.disconnect(true);
@@ -31,9 +31,10 @@ export function initializeSockets(io: Server) {
       const rawToken = typeof bearer === 'string' ? bearer : bearerHeader;
       const token = rawToken ?? cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('sid='))?.slice(4);
       const key = sessionKey(token);
-      const session = key && await findActiveSession(key);
+      const session = key && await findActiveSession(key, typeof rawToken === 'string');
       if (!session || session.user.forcePasswordChange) return next(new Error('Unauthorized'));
       socket.data.sessionId = key;
+      socket.data.mobileOnly = typeof rawToken === 'string';
       next();
     } catch { next(new Error('Unauthorized')); }
   });
